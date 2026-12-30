@@ -3,13 +3,67 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
+/// Canonical package registry family shared across lockfile formats targeting the same registry.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryFamily {
+    Cargo,
+    Pypi,
+    Npm,
+    Go,
+}
+
+impl RegistryFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Pypi => "pypi",
+            Self::Npm => "npm",
+            Self::Go => "go",
+        }
+    }
+
+    pub const fn purl_type(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Pypi => "pypi",
+            Self::Npm => "npm",
+            Self::Go => "golang",
+        }
+    }
+}
+
+impl fmt::Display for RegistryFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RegistryFamily {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cargo" | "rust" => Ok(Self::Cargo),
+            "pypi" | "python" => Ok(Self::Pypi),
+            "npm" => Ok(Self::Npm),
+            "go" | "golang" => Ok(Self::Go),
+            other => Err(format!(
+                "unknown registry family '{other}' (expected cargo, pypi, npm, or go)"
+            )),
+        }
+    }
+}
+
 /// Supported package lockfile ecosystems.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Ecosystem {
     Cargo,
     Uv,
+    Poetry,
     Pnpm,
+    Npm,
     GoSum,
 }
 
@@ -18,7 +72,9 @@ impl Ecosystem {
         match self {
             Self::Cargo => "cargo",
             Self::Uv => "uv",
+            Self::Poetry => "poetry",
             Self::Pnpm => "pnpm",
+            Self::Npm => "npm",
             Self::GoSum => "go",
         }
     }
@@ -27,8 +83,20 @@ impl Ecosystem {
         match self {
             Self::Cargo => "Cargo.lock",
             Self::Uv => "uv.lock",
+            Self::Poetry => "poetry.lock",
             Self::Pnpm => "pnpm-lock.yaml",
+            Self::Npm => "package-lock.json",
             Self::GoSum => "go.sum",
+        }
+    }
+
+    /// Canonical registry family shared by all lockfile formats using the same upstream registry.
+    pub const fn registry_family(self) -> RegistryFamily {
+        match self {
+            Self::Cargo => RegistryFamily::Cargo,
+            Self::Uv | Self::Poetry => RegistryFamily::Pypi,
+            Self::Pnpm | Self::Npm => RegistryFamily::Npm,
+            Self::GoSum => RegistryFamily::Go,
         }
     }
 }
@@ -46,10 +114,12 @@ impl FromStr for Ecosystem {
         match s.trim().to_ascii_lowercase().as_str() {
             "cargo" | "rust" | "cargo.lock" => Ok(Self::Cargo),
             "uv" | "pypi" | "python" | "uv.lock" => Ok(Self::Uv),
-            "pnpm" | "npm" | "pnpm-lock.yaml" => Ok(Self::Pnpm),
+            "poetry" | "poetry.lock" => Ok(Self::Poetry),
+            "pnpm" | "pnpm-lock.yaml" | "pnpm-lock.yml" => Ok(Self::Pnpm),
+            "npm" | "package-lock.json" | "npm-shrinkwrap.json" => Ok(Self::Npm),
             "go" | "gosum" | "go.sum" => Ok(Self::GoSum),
             other => Err(format!(
-                "unknown ecosystem '{other}' (expected cargo, uv, pnpm, or go)"
+                "unknown ecosystem '{other}' (expected cargo, uv, poetry, pnpm, npm, or go)"
             )),
         }
     }
@@ -219,6 +289,15 @@ pub struct LockfileFlags {
     /// no `hash`). Distinguishes "hash removed" from "artifact dropped" in same-version diffs.
     #[serde(default)]
     pub unhashed_artifacts: Vec<String>,
+    /// True when the lockfile attributes this package strictly to development dependencies.
+    #[serde(default)]
+    pub dev_only: bool,
+    /// True when the lockfile attributes this package strictly to optional dependencies.
+    #[serde(default)]
+    pub optional_only: bool,
+    /// True when the package is bundled inside an enclosing parent tarball (`inBundle` / `bundled`).
+    #[serde(default)]
+    pub in_bundle: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -370,6 +449,18 @@ pub struct MutatedPackage {
     pub depth: usize,
 }
 
+/// Bounded reverse-dependency and subtree impact of a changed package in the head graph.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BlastRadius {
+    pub affected_roots: usize,
+    pub dependent_packages: usize,
+    pub reachable_subtree: usize,
+    pub min_depth: usize,
+    pub blast_score: u8,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiffSummary {
     pub base_packages: usize,
@@ -379,6 +470,8 @@ pub struct DiffSummary {
     pub updated_count: usize,
     pub mutated_count: usize,
     pub max_new_depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_blast_radius: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,6 +488,9 @@ pub struct GraphDiff {
     /// Go only: go.mod requirement (selection) changes between base and head.
     #[serde(default)]
     pub go_selection_changes: Vec<GoSelectionChange>,
+    /// Bounded blast-radius impact per changed head node.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blast_radii: BTreeMap<NodeKey, BlastRadius>,
     /// Analysis limits reached while diffing (results past the limit are incomplete).
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -645,6 +741,8 @@ pub struct PackageRisk {
     pub max_severity: Severity,
     pub finding_count: usize,
     pub intro_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<BlastRadius>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]

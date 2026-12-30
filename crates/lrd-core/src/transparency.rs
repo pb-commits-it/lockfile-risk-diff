@@ -1,6 +1,6 @@
 use crate::archive::MAX_COMPRESSED_BYTES;
 use crate::error::LrdError;
-use crate::model::{Ecosystem, PackageSource, TransparencyMode};
+use crate::model::{Ecosystem, PackageSource, RegistryFamily, TransparencyMode};
 use base64::Engine;
 use ed25519_compact::{KeyPair, PublicKey, Seed, Signature};
 use serde::{Deserialize, Serialize};
@@ -301,8 +301,24 @@ impl EvidenceBundleProvider {
         self.metadata.values()
     }
 
+    /// Normalize an evidence bundle key prefix to its canonical `RegistryFamily` prefix
+    /// (`npm:`, `pypi:`, `cargo:`, `go:`), mapping legacy v0.1.0 prefixes (`pnpm:` -> `npm:`,
+    /// `uv:` -> `pypi:`, `poetry:` -> `pypi:`).
+    pub fn normalize_bundle_key(key: &str) -> String {
+        let Some((prefix, rest)) = key.split_once(':') else {
+            return key.to_string();
+        };
+        match prefix.to_ascii_lowercase().as_str() {
+            "npm" | "pnpm" => format!("npm:{rest}"),
+            "pypi" | "uv" | "poetry" => format!("pypi:{rest}"),
+            "cargo" => format!("cargo:{rest}"),
+            "go" | "gosum" => format!("go:{rest}"),
+            _ => key.to_string(),
+        }
+    }
+
     pub fn package_key(eco: Ecosystem, name: &str, version: &str) -> String {
-        format!("{}:{name}@{version}", eco.as_str())
+        format!("{}:{name}@{version}", eco.registry_family().as_str())
     }
 
     pub fn insert_metadata(
@@ -383,7 +399,13 @@ impl EvidenceBundleProvider {
             ..Self::default()
         };
         for (k, m) in manifest.packages {
-            provider.metadata.insert(k, m);
+            let canon = Self::normalize_bundle_key(&k);
+            if provider.metadata.contains_key(&canon) {
+                return Err(LrdError::Transparency(format!(
+                    "conflicting duplicate canonical bundle metadata key '{canon}' (from '{k}')"
+                )));
+            }
+            provider.metadata.insert(canon, m);
         }
 
         let archives_dir = root.join("archives");
@@ -404,7 +426,13 @@ impl EvidenceBundleProvider {
                 check_bundle_file(&path, &root, "bundle archive")
                     .map_err(|e| LrdError::Transparency(e.to_string()))?;
             }
-            provider.archive_files.insert(k, path);
+            let canon = Self::normalize_bundle_key(&k);
+            if provider.archive_files.contains_key(&canon) {
+                return Err(LrdError::Transparency(format!(
+                    "conflicting duplicate canonical bundle archive key '{canon}' (from '{k}')"
+                )));
+            }
+            provider.archive_files.insert(canon, path);
         }
 
         Ok(provider)
@@ -2054,11 +2082,11 @@ impl EvidenceProvider for LiveRegistryProvider {
             return Ok(None);
         }
         let (name, version) = (req.name.as_str(), req.version.as_str());
-        match req.ecosystem {
-            Ecosystem::Cargo => self.fetch_cargo_meta(name, version),
-            Ecosystem::Uv => self.fetch_pypi_meta(name, version),
-            Ecosystem::Pnpm => self.fetch_npm_meta(name, version),
-            Ecosystem::GoSum => self.fetch_go_meta(name, version),
+        match req.ecosystem.registry_family() {
+            RegistryFamily::Cargo => self.fetch_cargo_meta(name, version),
+            RegistryFamily::Pypi => self.fetch_pypi_meta(name, version),
+            RegistryFamily::Npm => self.fetch_npm_meta(name, version),
+            RegistryFamily::Go => self.fetch_go_meta(name, version),
         }
     }
 

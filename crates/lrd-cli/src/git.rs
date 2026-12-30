@@ -580,7 +580,9 @@ fn classify_lockfile_path(path: &str) -> Option<Ecosystem> {
     match filename {
         "Cargo.lock" => Some(Ecosystem::Cargo),
         "uv.lock" => Some(Ecosystem::Uv),
+        "poetry.lock" => Some(Ecosystem::Poetry),
         "pnpm-lock.yaml" | "pnpm-lock.yml" => Some(Ecosystem::Pnpm),
+        "package-lock.json" | "npm-shrinkwrap.json" => Some(Ecosystem::Npm),
         "go.sum" => Some(Ecosystem::GoSum),
         _ => None,
     }

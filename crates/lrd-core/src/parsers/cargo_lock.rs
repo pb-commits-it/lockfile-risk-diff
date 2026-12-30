@@ -16,6 +16,15 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         message: e.to_string(),
     })?;
 
+    if let Some(meta) = value.get("metadata").and_then(|v| v.as_table()) {
+        if meta.contains_key("content-hash") || meta.contains_key("lock-version") {
+            return Err(LrdError::Parse {
+                ecosystem: Ecosystem::Cargo,
+                message: "TOML [metadata] contains poetry.lock fields ('content-hash' / 'lock-version'); refusing to parse as Cargo.lock".to_string(),
+            });
+        }
+    }
+
     let format_version = value
         .get("version")
         .and_then(|v| v.as_integer())
@@ -25,8 +34,14 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     let mut graph = LockfileGraph::new(Ecosystem::Cargo, format_version);
     let block_lines = collect_package_header_lines(content);
 
-    let Some(packages) = value.get("package").and_then(|v| v.as_array()) else {
+    let Some(packages_val) = value.get("package") else {
         return Ok(graph);
+    };
+    let Some(packages) = packages_val.as_array() else {
+        return Err(LrdError::Parse {
+            ecosystem: Ecosystem::Cargo,
+            message: "top-level 'package' entry is not an array of tables".to_string(),
+        });
     };
 
     let mut raw_deps: Vec<(NodeKey, Vec<String>)> = Vec::with_capacity(packages.len());
@@ -35,7 +50,10 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
 
     for (idx, pkg_val) in packages.iter().enumerate() {
         let Some(tbl) = pkg_val.as_table() else {
-            continue;
+            return Err(LrdError::Parse {
+                ecosystem: Ecosystem::Cargo,
+                message: format!("package entry #{idx} is not a table"),
+            });
         };
         let name = tbl
             .get("name")
@@ -54,6 +72,16 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             })?
             .to_string();
 
+        if let Some(src_val) = tbl.get("source") {
+            if !src_val.is_str() {
+                return Err(LrdError::Parse {
+                    ecosystem: Ecosystem::Cargo,
+                    message: format!(
+                        "package '{name}' has non-string 'source' (expected Cargo source string)"
+                    ),
+                });
+            }
+        }
         let source_str = tbl.get("source").and_then(|v| v.as_str());
         let checksum_str = tbl.get("checksum").and_then(|v| v.as_str());
 
@@ -78,15 +106,32 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             );
         }
 
-        let dep_strs: Vec<String> = tbl
-            .get("dependencies")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dep_strs: Vec<String> = match tbl.get("dependencies") {
+            None => Vec::new(),
+            Some(deps_val) => {
+                let Some(arr) = deps_val.as_array() else {
+                    return Err(LrdError::Parse {
+                        ecosystem: Ecosystem::Cargo,
+                        message: format!(
+                            "package '{name}' has non-array 'dependencies' (expected Cargo string array)"
+                        ),
+                    });
+                };
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return Err(LrdError::Parse {
+                            ecosystem: Ecosystem::Cargo,
+                            message: format!(
+                                "package '{name}' has non-string dependency entry in 'dependencies'"
+                            ),
+                        });
+                    };
+                    out.push(s.to_string());
+                }
+                out
+            }
+        };
 
         let is_root = matches!(source, PackageSource::Workspace);
         if is_root {

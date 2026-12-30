@@ -152,7 +152,9 @@ enum EcosystemArg {
     Auto,
     Cargo,
     Uv,
+    Poetry,
     Pnpm,
+    Npm,
     Go,
 }
 
@@ -447,7 +449,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     .map_err(|e| e.to_string())?,
                 EcosystemArg::Cargo => Ecosystem::Cargo,
                 EcosystemArg::Uv => Ecosystem::Uv,
+                EcosystemArg::Poetry => Ecosystem::Poetry,
                 EcosystemArg::Pnpm => Ecosystem::Pnpm,
+                EcosystemArg::Npm => Ecosystem::Npm,
                 EcosystemArg::Go => Ecosystem::GoSum,
             };
 

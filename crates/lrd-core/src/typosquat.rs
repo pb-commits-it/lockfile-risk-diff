@@ -1,5 +1,5 @@
 use crate::corpus::builtin_corpus;
-use crate::model::{normalize_pep503, Ecosystem};
+use crate::model::{normalize_pep503, Ecosystem, RegistryFamily};
 use std::collections::{HashMap, HashSet};
 
 /// Classification of how a candidate package name resembles a protected target.
@@ -279,12 +279,12 @@ impl TyposquatIndex {
         let (cand_ns, cand_leaf) = split_namespace(self.ecosystem, &lower);
 
         // Go module special handling: compare both org and repo segments cleanly.
-        if self.ecosystem == Ecosystem::GoSum {
+        if self.ecosystem.registry_family() == RegistryFamily::Go {
             return self.check_go_module(&lower, cand_ns.as_deref(), &cand_leaf, scratch);
         }
 
         // npm scope confusion: `@evil/lodash` vs `lodash`, or `babel-core` vs `@babel/core`
-        if self.ecosystem == Ecosystem::Pnpm {
+        if self.ecosystem.registry_family() == RegistryFamily::Npm {
             if let Some(ref ns) = cand_ns {
                 // Allow well-known `@types/*` declarations.
                 if ns == "@types" {
@@ -608,15 +608,17 @@ pub fn damerau_levenshtein(a: &str, b: &str, max_dist: usize, scratch: &mut DlSc
 }
 
 fn canonical_for_match(eco: Ecosystem, name: &str) -> String {
-    match eco {
-        Ecosystem::Uv => normalize_pep503(name),
-        Ecosystem::Cargo | Ecosystem::Pnpm | Ecosystem::GoSum => name.trim().to_ascii_lowercase(),
+    match eco.registry_family() {
+        RegistryFamily::Pypi => normalize_pep503(name),
+        RegistryFamily::Cargo | RegistryFamily::Npm | RegistryFamily::Go => {
+            name.trim().to_ascii_lowercase()
+        }
     }
 }
 
 fn split_namespace(eco: Ecosystem, lower: &str) -> (Option<String>, String) {
-    match eco {
-        Ecosystem::Pnpm => {
+    match eco.registry_family() {
+        RegistryFamily::Npm => {
             if lower.starts_with('@') {
                 if let Some((scope, pkg)) = lower.split_once('/') {
                     return (Some(scope.to_string()), pkg.to_string());
@@ -624,7 +626,7 @@ fn split_namespace(eco: Ecosystem, lower: &str) -> (Option<String>, String) {
             }
             (None, lower.to_string())
         }
-        Ecosystem::GoSum => {
+        RegistryFamily::Go => {
             // Strip Go major-version suffix (`/v2`, `/v3`, ...).
             let parts: Vec<&str> = lower.split('/').collect();
             let effective = if parts.len() >= 4
@@ -643,7 +645,7 @@ fn split_namespace(eco: Ecosystem, lower: &str) -> (Option<String>, String) {
                 (None, lower.to_string())
             }
         }
-        Ecosystem::Cargo | Ecosystem::Uv => (None, lower.to_string()),
+        RegistryFamily::Cargo | RegistryFamily::Pypi => (None, lower.to_string()),
     }
 }
 

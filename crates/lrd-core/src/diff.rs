@@ -1,5 +1,5 @@
 use crate::model::{
-    AddedPackage, ChecksumMutation, DepEdge, DiffSummary, GoReplace, GoReplaceChange,
+    AddedPackage, BlastRadius, ChecksumMutation, DepEdge, DiffSummary, GoReplace, GoReplaceChange,
     GoSelectionChange, GraphDiff, LockfileGraph, MutatedPackage, NodeKey, PackageNode,
     PackageSource, RemovedPackage, UpdatedPackage, VersionDirection,
 };
@@ -23,18 +23,23 @@ pub struct DiffLimits {
     pub fanout_visit_budget: usize,
     /// Edge examinations of the shortest introduction-path search over the head graph.
     pub path_edge_budget: usize,
+    /// Total node visits and edge examinations across all blast-radius traversals of the diff.
+    pub blast_visit_budget: usize,
 }
 
 /// Default aggregate fan-out traversal budget (node visits and edge examinations per audit).
 pub const DEFAULT_FANOUT_VISIT_BUDGET: usize = 2_000_000;
 /// Default introduction-path search budget (edge examinations per audit).
 pub const DEFAULT_PATH_EDGE_BUDGET: usize = 4_000_000;
+/// Default aggregate blast-radius traversal budget (node visits and edge examinations per audit).
+pub const DEFAULT_BLAST_VISIT_BUDGET: usize = 2_000_000;
 
 impl Default for DiffLimits {
     fn default() -> Self {
         Self {
             fanout_visit_budget: DEFAULT_FANOUT_VISIT_BUDGET,
             path_edge_budget: DEFAULT_PATH_EDGE_BUDGET,
+            blast_visit_budget: DEFAULT_BLAST_VISIT_BUDGET,
         }
     }
 }
@@ -287,6 +292,21 @@ pub fn diff_graphs_with_limits(
         },
     );
     replace_changes.extend(effective.activations);
+    let mut blast_budget = WorkBudget::new(limits.blast_visit_budget);
+    let mut changed_keys: BTreeSet<&NodeKey> = BTreeSet::new();
+    for a in &added {
+        changed_keys.insert(&a.node.key);
+    }
+    for u in &updated {
+        for n in &u.new_nodes {
+            changed_keys.insert(&n.key);
+        }
+    }
+    for m in &mutated_in_place {
+        changed_keys.insert(&m.new_node.key);
+    }
+    let blast_radii = compute_blast_radii(head, &changed_keys, &intro_paths, &mut blast_budget);
+
     let mut warnings = Vec::new();
     if path_budget.skipped > 0 {
         warnings.push(format!(
@@ -300,6 +320,12 @@ pub fn diff_graphs_with_limits(
             limits.fanout_visit_budget, fanout_budget.skipped
         ));
     }
+    if blast_budget.skipped > 0 {
+        warnings.push(format!(
+            "blast-radius analysis stopped after its budget of {} visits; blast radius for {} changed package(s) is capped",
+            limits.blast_visit_budget, blast_budget.skipped
+        ));
+    }
 
     let max_new_depth = added
         .iter()
@@ -308,6 +334,7 @@ pub fn diff_graphs_with_limits(
         .chain(mutated_in_place.iter().map(|m| m.depth))
         .max()
         .unwrap_or(0);
+    let max_blast_radius = blast_radii.values().map(|b| b.blast_score).max();
 
     let summary = DiffSummary {
         base_packages: base
@@ -325,6 +352,7 @@ pub fn diff_graphs_with_limits(
         updated_count: updated.len(),
         mutated_count: mutated_in_place.len(),
         max_new_depth,
+        max_blast_radius,
     };
 
     GraphDiff {
@@ -336,6 +364,7 @@ pub fn diff_graphs_with_limits(
         summary,
         replace_changes,
         go_selection_changes,
+        blast_radii,
         warnings,
     }
 }
@@ -1560,6 +1589,178 @@ fn count_reachable_new_nodes(
     count
 }
 
+/// Compute bounded deterministic reverse-dependency and forward-subtree blast radius for every
+/// changed head node using a deduplicated O(V + E) concrete-node adjacency index and
+/// generation-stamped visited tables.
+fn compute_blast_radii(
+    head: &LockfileGraph,
+    changed_keys: &BTreeSet<&NodeKey>,
+    intro_paths: &PathIndex<'_>,
+    budget: &mut WorkBudget,
+) -> BTreeMap<NodeKey, BlastRadius> {
+    let mut out = BTreeMap::new();
+    if changed_keys.is_empty() || head.nodes.is_empty() {
+        return out;
+    }
+
+    let keys: Vec<&NodeKey> = head.nodes.keys().collect();
+    let n = keys.len();
+    let key_to_id: HashMap<&NodeKey, usize> =
+        keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+
+    let explicit_roots: HashSet<&NodeKey> = head
+        .roots
+        .iter()
+        .filter_map(|r| head.nodes.get_key_value(r).map(|(k, _)| k))
+        .collect();
+    let has_explicit_roots = !explicit_roots.is_empty();
+
+    let mut is_root = vec![false; n];
+    let mut is_workspace = vec![false; n];
+    let mut fwd_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    let mut seen_targets: HashSet<usize> = HashSet::new();
+    for (id, &key) in keys.iter().enumerate() {
+        let node = &head.nodes[key];
+        is_workspace[id] = matches!(node.source, PackageSource::Workspace);
+        is_root[id] = if has_explicit_roots {
+            explicit_roots.contains(key)
+        } else {
+            node.direct
+        };
+        seen_targets.clear();
+        for edge in &node.dependencies {
+            let Some(ref tk) = edge.target_key else {
+                continue;
+            };
+            let Some(&tid) = key_to_id.get(tk) else {
+                continue;
+            };
+            if seen_targets.insert(tid) {
+                fwd_adj[id].push(tid);
+                rev_adj[tid].push(id);
+            }
+        }
+    }
+
+    let mut visited_rev: Vec<u32> = vec![0; n];
+    let mut visited_fwd: Vec<u32> = vec![0; n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut generation: u32 = 0;
+
+    for &key in changed_keys {
+        let Some(&start_id) = key_to_id.get(key) else {
+            continue;
+        };
+        generation = generation.wrapping_add(1);
+        if generation == 0 {
+            visited_rev.fill(0);
+            visited_fwd.fill(0);
+            generation = 1;
+        }
+
+        let mut affected_roots = 0usize;
+        let mut dependent_packages = 0usize;
+        let mut reachable_subtree = 0usize;
+        let mut truncated = false;
+
+        // Reverse BFS: dependents and affected roots.
+        queue.clear();
+        visited_rev[start_id] = generation;
+        if is_root[start_id] {
+            affected_roots += 1;
+        }
+        queue.push_back(start_id);
+        'rev: while let Some(curr) = queue.pop_front() {
+            if !budget.charge() {
+                truncated = true;
+                break 'rev;
+            }
+            for &parent in &rev_adj[curr] {
+                if !budget.charge() {
+                    truncated = true;
+                    break 'rev;
+                }
+                if visited_rev[parent] != generation {
+                    visited_rev[parent] = generation;
+                    if is_root[parent] {
+                        affected_roots += 1;
+                    }
+                    if !is_workspace[parent] {
+                        dependent_packages += 1;
+                    }
+                    queue.push_back(parent);
+                }
+            }
+        }
+
+        // Forward BFS: transitive subtree reachable from this changed package.
+        queue.clear();
+        visited_fwd[start_id] = generation;
+        queue.push_back(start_id);
+        'fwd: while let Some(curr) = queue.pop_front() {
+            if !budget.charge() {
+                truncated = true;
+                break 'fwd;
+            }
+            for &child in &fwd_adj[curr] {
+                if !budget.charge() {
+                    truncated = true;
+                    break 'fwd;
+                }
+                if visited_fwd[child] != generation {
+                    visited_fwd[child] = generation;
+                    if !is_workspace[child] {
+                        reachable_subtree += 1;
+                    }
+                    queue.push_back(child);
+                }
+            }
+        }
+
+        if truncated {
+            budget.skipped += 1;
+        }
+
+        let min_depth = intro_paths
+            .first
+            .get(key)
+            .map(|&si| intro_paths.states[si].depth)
+            .unwrap_or(0);
+
+        let root_pts = (affected_roots.min(4) * 10) as u8;
+        let dep_pts = if dependent_packages == 0 {
+            0
+        } else {
+            (dependent_packages.min(100) * 40).div_ceil(100).min(40) as u8
+        };
+        let sub_pts = if reachable_subtree == 0 {
+            0
+        } else {
+            (reachable_subtree.min(100) * 20).div_ceil(100).min(20) as u8
+        };
+        let blast_score = root_pts
+            .saturating_add(dep_pts)
+            .saturating_add(sub_pts)
+            .min(100);
+
+        out.insert(
+            key.clone(),
+            BlastRadius {
+                affected_roots,
+                dependent_packages,
+                reachable_subtree,
+                min_depth,
+                blast_score,
+                truncated,
+            },
+        );
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod multi_version_pairing_tests {
     use super::*;
@@ -2562,5 +2763,93 @@ mod graph_budget_tests {
         assert_eq!(d.mutated_in_place.len(), 1, "{d:#?}");
         let f = evaluate_structural_rules(&d, &AuditOptions::new("uv.lock", 0));
         assert!(!f.iter().any(|f| f.rule_id == RuleId::Lrd012), "{f:#?}");
+    }
+
+    #[test]
+    fn blast_radius_computes_diamond_counts_and_marks_truncation_on_budget_cap() {
+        let base_doc = r#"version = 4
+
+[[package]]
+name = "app-a"
+version = "0.1.0"
+dependencies = ["mid-1", "mid-2"]
+
+[[package]]
+name = "app-b"
+version = "0.1.0"
+dependencies = ["mid-2"]
+
+[[package]]
+name = "mid-1"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111111111111111111111111111111111111111111111111111111111111111"
+dependencies = ["shared"]
+
+[[package]]
+name = "mid-2"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2222222222222222222222222222222222222222222222222222222222222222"
+dependencies = ["shared"]
+
+[[package]]
+name = "shared"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3333333333333333333333333333333333333333333333333333333333333333"
+dependencies = ["leaf"]
+
+[[package]]
+name = "leaf"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4444444444444444444444444444444444444444444444444444444444444444"
+"#;
+        let head_doc = base_doc.replace(
+            "name = \"shared\"\nversion = \"1.0.0\"",
+            "name = \"shared\"\nversion = \"1.0.1\"",
+        );
+        let b = parse(Ecosystem::Cargo, base_doc);
+        let h = parse(Ecosystem::Cargo, &head_doc);
+        let d = diff_graphs(&b, &h);
+        let br = d
+            .blast_radii
+            .iter()
+            .find(|(k, _)| k.name == "shared")
+            .map(|(_, br)| br)
+            .expect("blast radius for shared");
+        assert_eq!(br.affected_roots, 2);
+        assert_eq!(br.dependent_packages, 2);
+        assert_eq!(br.reachable_subtree, 1);
+        assert_eq!(br.min_depth, 2);
+        assert!(!br.truncated);
+        // 2 roots -> 20 pts; 2 dependents -> (80+99)/100 = 1 pt; 1 subtree -> (20+99)/100 = 1 pt => 22
+        assert_eq!(br.blast_score, 22);
+        assert_eq!(d.summary.max_blast_radius, Some(22));
+
+        let capped = diff_graphs_with_limits(
+            &b,
+            &h,
+            DiffLimits {
+                blast_visit_budget: 2,
+                ..DiffLimits::default()
+            },
+        );
+        let br_cap = capped
+            .blast_radii
+            .iter()
+            .find(|(k, _)| k.name == "shared")
+            .map(|(_, br)| br)
+            .unwrap();
+        assert!(br_cap.truncated);
+        assert!(
+            capped
+                .warnings
+                .iter()
+                .any(|w| w.contains("blast-radius analysis stopped")),
+            "{:?}",
+            capped.warnings
+        );
     }
 }

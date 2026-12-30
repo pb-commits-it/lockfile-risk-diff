@@ -1,4 +1,5 @@
-use crate::model::{AuditReport, Severity, Verdict};
+use crate::model::{AuditReport, BlastRadius, Severity, Verdict};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Unicode bidirectional formatting controls that can visually reorder terminal text
@@ -103,6 +104,15 @@ pub fn render_terminal(report: &AuditReport, use_color: bool) -> String {
     }
 
     let active: Vec<_> = report.findings.iter().filter(|f| !f.suppressed).collect();
+    let blast_lookup: HashMap<(&str, &str), &BlastRadius> = report
+        .package_risks
+        .iter()
+        .filter_map(|p| {
+            p.blast_radius
+                .as_ref()
+                .map(|br| ((p.name.as_str(), p.version.as_str()), br))
+        })
+        .collect();
     if active.is_empty() {
         let _ = writeln!(out, "No active risk findings.");
     } else {
@@ -139,6 +149,20 @@ pub fn render_terminal(report: &AuditReport, use_color: bool) -> String {
                     .map(|s| sanitize_terminal_text(s))
                     .collect();
                 let _ = writeln!(out, "    path: {}", chain.join(" -> "));
+            }
+            if let Some(br) =
+                blast_lookup.get(&(f.package_name.as_str(), f.package_version.as_str()))
+            {
+                let cap_note = if br.truncated { " [capped]" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "    blast: {}/100{}, roots={}, dependents={}, subtree={}",
+                    br.blast_score,
+                    cap_note,
+                    br.affected_roots,
+                    br.dependent_packages,
+                    br.reachable_subtree
+                );
             }
             for ev in &f.evidence {
                 let _ = writeln!(out, "    evidence: {}", sanitize_terminal_text(ev));

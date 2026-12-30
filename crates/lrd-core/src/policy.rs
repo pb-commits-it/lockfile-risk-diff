@@ -1,5 +1,5 @@
 use crate::error::LrdError;
-use crate::model::{normalize_pep503, Ecosystem, Finding, RuleId, Severity};
+use crate::model::{normalize_pep503, Ecosystem, Finding, RegistryFamily, RuleId, Severity};
 use crate::time_util::parse_rfc3339_utc;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -170,9 +170,9 @@ impl PolicyConfig {
 ///   case-sensitively.
 fn package_names_match(ecosystem: Ecosystem, entry: &str, finding: &str) -> bool {
     let entry = entry.trim();
-    match ecosystem {
-        Ecosystem::Uv => normalize_pep503(entry) == normalize_pep503(finding),
-        Ecosystem::GoSum | Ecosystem::Pnpm | Ecosystem::Cargo => entry == finding,
+    match ecosystem.registry_family() {
+        RegistryFamily::Pypi => normalize_pep503(entry) == normalize_pep503(finding),
+        RegistryFamily::Go | RegistryFamily::Npm | RegistryFamily::Cargo => entry == finding,
     }
 }
 

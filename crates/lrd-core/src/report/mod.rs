@@ -177,6 +177,7 @@ pub(crate) mod test_support {
             max_severity,
             finding_count: 1,
             intro_path: Vec::new(),
+            blast_radius: None,
         }
     }
 

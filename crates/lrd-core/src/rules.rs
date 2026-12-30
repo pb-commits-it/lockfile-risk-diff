@@ -176,16 +176,20 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
         }
 
         if !m.old_node.flags.requires_build && m.new_node.flags.requires_build {
+            let (flag_name, eco_label) = match m.new_node.key.ecosystem {
+                Ecosystem::Npm => ("hasInstallScript", "npm"),
+                _ => ("requiresBuild", "pnpm"),
+            };
             findings.push(make_finding(
                 RuleId::Lrd003,
                 Severity::High,
                 30,
                 &m.new_node,
                 format!(
-                    "Lockfile marks newly enabled build/install lifecycle hook (`requiresBuild: true`) on {}@{}",
+                    "Lockfile marks newly enabled build/install lifecycle hook (`{flag_name}: true`) on {}@{}",
                     m.new_node.key.name, m.new_node.key.version
                 ),
-                vec!["pnpm lockfile flag `requiresBuild` flipped false -> true".to_string()],
+                vec![format!("{eco_label} lockfile flag `{flag_name}` flipped false -> true")],
                 &m.intro_path,
                 &lf,
             ));
@@ -202,16 +206,22 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
         check_missing_checksum(node, &a.intro_path, &lf, &mut findings);
 
         if node.flags.requires_build {
+            let (flag_name, eco_label) = match node.key.ecosystem {
+                Ecosystem::Npm => ("hasInstallScript", "npm"),
+                _ => ("requiresBuild", "pnpm"),
+            };
             findings.push(make_finding(
                 RuleId::Lrd003,
                 Severity::High,
                 30,
                 node,
                 format!(
-                    "Newly added package {}@{} requires install-time build execution (`requiresBuild: true`)",
+                    "Newly added package {}@{} requires install-time build execution (`{flag_name}: true`)",
                     node.key.name, node.key.version
                 ),
-                vec!["pnpm lockfile sets `requiresBuild: true` on newly added package".to_string()],
+                vec![format!(
+                    "{eco_label} lockfile sets `{flag_name}: true` on newly added package"
+                )],
                 &a.intro_path,
                 &lf,
             ));
@@ -304,18 +314,24 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
             }
 
             if !old_required_build && nn.flags.requires_build {
+                let (flag_name, eco_label) = match nn.key.ecosystem {
+                    Ecosystem::Npm => ("hasInstallScript", "npm"),
+                    _ => ("requiresBuild", "pnpm"),
+                };
                 findings.push(make_finding(
                     RuleId::Lrd003,
                     Severity::High,
                     30,
                     nn,
                     format!(
-                        "Version bump of {} ({} -> {}) newly enabled `requiresBuild: true`",
+                        "Version bump of {} ({} -> {}) newly enabled `{flag_name}: true`",
                         nn.key.name,
                         old_vers.join(", "),
                         nn.key.version
                     ),
-                    vec!["pnpm lockfile flag `requiresBuild` flipped false -> true".to_string()],
+                    vec![format!(
+                        "{eco_label} lockfile flag `{flag_name}` flipped false -> true"
+                    )],
                     &u.intro_path,
                     &lf,
                 ));
@@ -1969,6 +1985,11 @@ fn check_missing_checksum(
     lf: &Option<String>,
     findings: &mut Vec<Finding>,
 ) {
+    // Bundled dependencies (`inBundle`/`bundled`) inherit tarball integrity from their enclosing
+    // parent package when the parser verified a hashed enclosing parent.
+    if node.flags.in_bundle && node.flags.unhashed_artifacts.is_empty() {
+        return;
+    }
     if matches!(
         node.source,
         PackageSource::OfficialRegistry { .. } | PackageSource::CustomRegistry { .. }
@@ -2079,6 +2100,29 @@ pub fn build_report(
             && a.summary == b.summary
     });
 
+    // Index computed blast-radius metrics by `(name, version)`, keeping the highest-impact
+    // variant when multiple sources share `(name, version)`.
+    let mut blast_by_pkg: HashMap<(&str, &str), &crate::model::BlastRadius> = HashMap::new();
+    for (k, br) in &diff.blast_radii {
+        let key = (k.name.as_str(), k.version.as_str());
+        blast_by_pkg
+            .entry(key)
+            .and_modify(|cur| {
+                let rank = |b: &crate::model::BlastRadius| {
+                    (
+                        b.blast_score,
+                        b.affected_roots,
+                        b.dependent_packages,
+                        b.reachable_subtree,
+                    )
+                };
+                if rank(br) > rank(cur) {
+                    *cur = br;
+                }
+            })
+            .or_insert(br);
+    }
+
     // Aggregate per-package risk scores (unsuppressed findings only).
     let mut pkg_map: BTreeMap<(String, String), PackageRisk> = BTreeMap::new();
     for f in findings.iter().filter(|f| !f.suppressed) {
@@ -2092,6 +2136,9 @@ pub fn build_report(
                 max_severity: f.severity,
                 finding_count: 0,
                 intro_path: f.intro_path.clone(),
+                blast_radius: blast_by_pkg
+                    .get(&(f.package_name.as_str(), f.package_version.as_str()))
+                    .map(|br| (*br).clone()),
             });
         entry.score = entry.score.saturating_add(f.weight).min(100);
         if f.severity > entry.max_severity {

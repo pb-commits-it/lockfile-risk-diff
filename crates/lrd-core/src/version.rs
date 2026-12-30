@@ -2,16 +2,16 @@ use crate::model::Ecosystem;
 use std::cmp::Ordering;
 
 /// Compare two package versions using ecosystem-appropriate semantics:
-/// - `Cargo` / `Pnpm`: SemVer (`semver::Version`) with numeric fallback
-/// - `Uv`: PEP 440 (`[N!]N(.N)*[{a|b|rc}N][.postN][.devN]`)
+/// - `Cargo` / `Pnpm` / `Npm`: SemVer (`semver::Version`) with numeric fallback
+/// - `Uv` / `Poetry`: PEP 440 (`[N!]N(.N)*[{a|b|rc}N][.postN][.devN]`)
 /// - `GoSum`: leading-`v` SemVer (`+incompatible` stripped) + pseudo-version support
 pub fn compare_versions(ecosystem: Ecosystem, old: &str, new: &str) -> Option<Ordering> {
     if old == new {
         return Some(Ordering::Equal);
     }
     match ecosystem {
-        Ecosystem::Cargo | Ecosystem::Pnpm => compare_semver_like(old, new),
-        Ecosystem::Uv => compare_pep440(old, new),
+        Ecosystem::Cargo | Ecosystem::Pnpm | Ecosystem::Npm => compare_semver_like(old, new),
+        Ecosystem::Uv | Ecosystem::Poetry => compare_pep440(old, new),
         Ecosystem::GoSum => {
             let a = old.strip_prefix('v').unwrap_or(old);
             let b = new.strip_prefix('v').unwrap_or(new);
@@ -30,7 +30,7 @@ pub fn is_patch_or_minor_bump(ecosystem: Ecosystem, old: &str, new: &str) -> boo
     if let (Ok(va), Ok(vb)) = (semver::Version::parse(a), semver::Version::parse(b)) {
         return vb > va && va.major == vb.major;
     }
-    if ecosystem == Ecosystem::Uv {
+    if matches!(ecosystem, Ecosystem::Uv | Ecosystem::Poetry) {
         if let (Some(pa), Some(pb)) = (Pep440::parse(old), Pep440::parse(new)) {
             return pb > pa && pa.epoch == pb.epoch && pa.release.first() == pb.release.first();
         }

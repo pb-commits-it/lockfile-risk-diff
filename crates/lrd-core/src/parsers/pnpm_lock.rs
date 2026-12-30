@@ -555,7 +555,7 @@ fn classify_pnpm_resolution(
 
 /// Detect classic pnpm/npm lockfile injection where a package key like `lodash@4.17.21`
 /// has `resolution.tarball` pointing to a tarball named for a completely different package.
-fn check_tarball_name_mismatch(pkg_name: &str, tarball_url: &str) -> Option<String> {
+pub(crate) fn check_tarball_name_mismatch(pkg_name: &str, tarball_url: &str) -> Option<String> {
     let base_pkg = pkg_name.rsplit('/').next().unwrap_or(pkg_name);
     let path = tarball_url.split('?').next().unwrap_or(tarball_url);
     let file = path.rsplit('/').next()?;

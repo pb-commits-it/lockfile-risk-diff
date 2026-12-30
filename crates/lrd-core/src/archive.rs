@@ -1,5 +1,5 @@
 use crate::error::LrdError;
-use crate::model::{Ecosystem, Severity};
+use crate::model::{Ecosystem, RegistryFamily, Severity};
 use base64::Engine;
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder};
@@ -206,14 +206,14 @@ pub fn inspect_archive_with_limits(
 
     let mut hooks = Vec::new();
     let mut incomplete = outcome.incomplete.clone();
-    match ecosystem {
-        Ecosystem::Pnpm => inspect_npm_files(&outcome.files, &mut hooks, &mut incomplete),
-        Ecosystem::Cargo => inspect_cargo_files(&outcome.files, &mut hooks, &mut incomplete),
-        Ecosystem::Uv => {
+    match ecosystem.registry_family() {
+        RegistryFamily::Npm => inspect_npm_files(&outcome.files, &mut hooks, &mut incomplete),
+        RegistryFamily::Cargo => inspect_cargo_files(&outcome.files, &mut hooks, &mut incomplete),
+        RegistryFamily::Pypi => {
             let root = detect_single_root_prefix(&outcome.all_paths);
             inspect_python_files(&outcome.files, root.as_deref(), &mut hooks, &mut incomplete);
         }
-        Ecosystem::GoSum => inspect_go_files(&outcome.files, &mut hooks, &mut incomplete),
+        RegistryFamily::Go => inspect_go_files(&outcome.files, &mut hooks, &mut incomplete),
     }
     if hooks.len() > limits.max_hooks {
         let dropped = hooks.len() - limits.max_hooks;
@@ -1285,17 +1285,17 @@ fn is_go_build_source(path: &str) -> bool {
 }
 
 fn classify_entry(ecosystem: Ecosystem, path: &str) -> EntryClass {
-    match ecosystem {
-        Ecosystem::Pnpm => match strip_first_component(path) {
+    match ecosystem.registry_family() {
+        RegistryFamily::Npm => match strip_first_component(path) {
             Some("package.json" | "binding.gyp") => EntryClass::Manifest,
             _ => EntryClass::Skip,
         },
-        Ecosystem::Cargo => match strip_first_component(path) {
+        RegistryFamily::Cargo => match strip_first_component(path) {
             Some("Cargo.toml") => EntryClass::Manifest,
             Some(rel) if rel.ends_with(".rs") => EntryClass::Source,
             _ => EntryClass::Skip,
         },
-        Ecosystem::Uv => {
+        RegistryFamily::Pypi => {
             // The sdist root is only known once every path has been seen, so accept the
             // candidate names at the top level or one directory down.
             let depth = path.split('/').count();
@@ -1311,7 +1311,7 @@ fn classify_entry(ecosystem: Ecosystem, path: &str) -> EntryClass {
                 EntryClass::Skip
             }
         }
-        Ecosystem::GoSum => {
+        RegistryFamily::Go => {
             if is_go_build_source(path) {
                 EntryClass::Source
             } else {

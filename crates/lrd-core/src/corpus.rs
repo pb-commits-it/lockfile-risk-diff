@@ -1,13 +1,13 @@
-use crate::model::Ecosystem;
+use crate::model::{Ecosystem, RegistryFamily};
 
 /// Curated top-ecosystem package corpus used for offline Damerau-Levenshtein,
 /// homoglyph, delimiter, scope, and combo-squat detection.
 pub fn builtin_corpus(ecosystem: Ecosystem) -> &'static [&'static str] {
-    match ecosystem {
-        Ecosystem::Pnpm => NPM_CORPUS,
-        Ecosystem::Uv => PYPI_CORPUS,
-        Ecosystem::Cargo => CARGO_CORPUS,
-        Ecosystem::GoSum => GO_CORPUS,
+    match ecosystem.registry_family() {
+        RegistryFamily::Npm => NPM_CORPUS,
+        RegistryFamily::Pypi => PYPI_CORPUS,
+        RegistryFamily::Cargo => CARGO_CORPUS,
+        RegistryFamily::Go => GO_CORPUS,
     }
 }
 

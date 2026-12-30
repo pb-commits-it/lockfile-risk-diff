@@ -7,6 +7,7 @@ pub mod corpus;
 pub mod diff;
 pub mod error;
 pub mod fonts;
+pub(crate) mod json_guard;
 pub mod model;
 pub mod parsers;
 pub mod policy;
