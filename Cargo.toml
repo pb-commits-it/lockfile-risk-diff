@@ -1,0 +1,26 @@
+[workspace]
+members = ["crates/lrd-core", "crates/lrd-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/pb-commits-it/lockfile-risk-diff"
+
+[workspace.dependencies]
+base64 = "0.23"
+clap = { version = "4.5", features = ["derive"] }
+ed25519-compact = { version = "2.6", default-features = false, features = ["std"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+semver = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2.0"
+toml = "0.8"
+ureq = { version = "3.0", default-features = false, features = ["rustls", "gzip"] }
+yaml-rust2 = "0.9"

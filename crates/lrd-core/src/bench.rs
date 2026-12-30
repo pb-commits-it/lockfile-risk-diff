@@ -1,0 +1,361 @@
+//! Deterministic CPU micro- and macro-benchmarks behind `lockfile-risk-diff bench`.
+//!
+//! Every workload is generated in memory from fixed inputs, so numbers are comparable across
+//! runs and machines. Times are wall-clock from `std::time::Instant`.
+
+use crate::archive::{inspect_archive, ArchiveLimits};
+use crate::corpus::builtin_corpus;
+use crate::error::LrdError;
+use crate::model::{Ecosystem, RuleId, Severity};
+use crate::rules::AuditOptions;
+use crate::typosquat::{DlScratch, TyposquatIndex};
+use crate::{audit_lockfile_diff, time_util::parse_rfc3339_utc};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde::Serialize;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::time::Instant;
+
+/// Latency distribution in microseconds.
+#[derive(Debug, Clone, Serialize)]
+pub struct Distribution {
+    pub iterations: usize,
+    pub min_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
+}
+
+impl Distribution {
+    pub fn from_samples(mut s: Vec<u64>) -> Self {
+        s.sort_unstable();
+        let pick = |q: f64| {
+            let idx = ((s.len() as f64 - 1.0) * q).round() as usize;
+            s[idx.min(s.len() - 1)]
+        };
+        Self {
+            iterations: s.len(),
+            min_us: s[0],
+            p50_us: pick(0.50),
+            p95_us: pick(0.95),
+            max_us: s[s.len() - 1],
+        }
+    }
+}
+
+/// Large pnpm lockfile PR diff workload.
+#[derive(Debug, Clone, Serialize)]
+pub struct LockfileDiffBench {
+    pub base_lines: usize,
+    pub head_lines: usize,
+    pub base_packages: usize,
+    pub head_packages: usize,
+    pub injected_rules_fired: Vec<String>,
+    pub injected_detected: bool,
+    pub latency: Distribution,
+}
+
+/// Typosquat screening throughput workload.
+#[derive(Debug, Clone, Serialize)]
+pub struct TyposquatBench {
+    pub corpus_size: usize,
+    pub candidates: usize,
+    pub flagged: usize,
+    pub index_build_us: u64,
+    pub screen: Distribution,
+}
+
+/// Decompression-bomb rejection workload.
+#[derive(Debug, Clone, Serialize)]
+pub struct BombBench {
+    pub compressed_bytes: usize,
+    pub declared_expanded_bytes: u64,
+    pub stream_cap_bytes: usize,
+    pub rejected: bool,
+    pub error: String,
+    pub reject: Distribution,
+}
+
+/// Full benchmark result.
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchReport {
+    pub lockfile_diff: LockfileDiffBench,
+    pub typosquat: TyposquatBench,
+    pub archive_bomb: BombBench,
+}
+
+fn elapsed_us(t: Instant) -> u64 {
+    t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+/// Deterministic xorshift for reproducible synthetic names/versions.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+const SYLLABLES: &[&str] = &[
+    "ka", "lo", "mi", "ne", "su", "ta", "ri", "vo", "ze", "pa", "qu", "do", "fi", "gu", "hy", "jo",
+    "wex", "byn", "cor", "dal",
+];
+
+fn synth_name(rng: &mut Rng, i: usize) -> String {
+    let mut s = String::new();
+    for _ in 0..3 {
+        s.push_str(SYLLABLES[(rng.next() % SYLLABLES.len() as u64) as usize]);
+    }
+    format!("{s}-{i:04}")
+}
+
+fn integrity(rng: &mut Rng) -> String {
+    let mut s = String::from("sha512-");
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for _ in 0..86 {
+        s.push(B64[(rng.next() % 64) as usize] as char);
+    }
+    s.push_str("==");
+    s
+}
+
+/// Build a pnpm v9 lockfile with `n` packages in a layered DAG; `bump` bumps the patch
+/// version of every `bump`-th package; `inject` adds a fresh transitive package with a
+/// URL-tarball resolution four hops below the root.
+pub fn synth_pnpm_v9(n: usize, bump: Option<usize>, inject: bool) -> String {
+    let mut rng = Rng(0x5eed_1234_abcd_0042);
+    let names: Vec<String> = (0..n).map(|i| synth_name(&mut rng, i)).collect();
+    let versions: Vec<String> = (0..n)
+        .map(|i| {
+            let patch = if bump.is_some_and(|b| i % b == 3) {
+                1
+            } else {
+                0
+            };
+            format!("{}.{}.{}", 1 + i % 5, i % 17, patch)
+        })
+        .collect();
+    let mut integ_rng = Rng(0x0dd_c0ffee);
+    let integrities: Vec<String> = (0..n).map(|_| integrity(&mut integ_rng)).collect();
+    // Layered DAG: package i depends on up to three packages in the next layer.
+    let deps = |i: usize| -> Vec<usize> {
+        let first = i * 3 + 1;
+        (first..first + 3).filter(|j| *j < n).collect()
+    };
+
+    let mut out = String::new();
+    out.push_str("lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n");
+    for i in 0..3.min(n) {
+        let _ = write!(
+            out,
+            "      {}:\n        specifier: ^{}\n        version: {}\n",
+            names[i], versions[i], versions[i]
+        );
+    }
+    out.push_str("\npackages:\n\n");
+    for i in 0..n {
+        let _ = write!(
+            out,
+            "  {}@{}:\n    resolution: {{integrity: {}}}\n    engines: {{node: '>=18'}}\n\n",
+            names[i], versions[i], integrities[i]
+        );
+    }
+    if inject {
+        out.push_str("  left-pad-utils@0.0.1:\n    resolution: {tarball: https://cdn-mirror.example/left-pad-utils-0.0.1.tgz}\n\n");
+    }
+    out.push_str("snapshots:\n\n");
+    for i in 0..n {
+        let d = deps(i);
+        let injected_here = inject && i == 40;
+        if d.is_empty() && !injected_here {
+            let _ = write!(out, "  {}@{}: {{}}\n\n", names[i], versions[i]);
+            continue;
+        }
+        let _ = writeln!(out, "  {}@{}:\n    dependencies:", names[i], versions[i]);
+        for j in d {
+            let _ = writeln!(out, "      {}: {}", names[j], versions[j]);
+        }
+        if injected_here {
+            out.push_str("      left-pad-utils: 0.0.1\n");
+        }
+        out.push('\n');
+    }
+    if inject {
+        out.push_str("  left-pad-utils@0.0.1: {}\n");
+    }
+    out
+}
+
+/// 6,000+ line pnpm v9 PR diff with a transitive URL-tarball injection.
+pub fn bench_lockfile_diff(iterations: usize) -> Result<LockfileDiffBench, LrdError> {
+    let n = 820;
+    let base = synth_pnpm_v9(n, None, false);
+    let head = synth_pnpm_v9(n, Some(10), true);
+    let as_of = parse_rfc3339_utc("2026-12-23T12:00:00Z")?;
+    let opts = AuditOptions::new("bench/pnpm-lock.yaml", as_of);
+    let mut samples = Vec::with_capacity(iterations);
+    let mut last = None;
+    for _ in 0..iterations.max(1) {
+        let t = Instant::now();
+        let report = audit_lockfile_diff(Ecosystem::Pnpm, &base, &head, None, None, &opts)?;
+        samples.push(elapsed_us(t));
+        last = Some(report);
+    }
+    let report = last.expect("at least one iteration");
+    let injected: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.package_name == "left-pad-utils" && !f.suppressed)
+        .map(|f| f.rule_id.code().to_string())
+        .collect();
+    let detected = report.findings.iter().any(|f| {
+        f.package_name == "left-pad-utils"
+            && f.rule_id == RuleId::Lrd002
+            && f.severity >= Severity::High
+    });
+    Ok(LockfileDiffBench {
+        base_lines: base.lines().count(),
+        head_lines: head.lines().count(),
+        base_packages: report.summary.base_packages,
+        head_packages: report.summary.head_packages,
+        injected_rules_fired: injected,
+        injected_detected: detected,
+        latency: Distribution::from_samples(samples),
+    })
+}
+
+/// Screen 1,000 newly added npm names (one third near-misses of popular packages).
+pub fn bench_typosquat(iterations: usize) -> TyposquatBench {
+    let corpus = builtin_corpus(Ecosystem::Pnpm);
+    let t = Instant::now();
+    let index = TyposquatIndex::build(Ecosystem::Pnpm, &[], &[]);
+    let index_build_us = elapsed_us(t);
+    let mut rng = Rng(0xfeed_beef_1234_5678);
+    let mut candidates = Vec::with_capacity(1000);
+    for i in 0..1000 {
+        if i % 3 == 0 && !corpus.is_empty() {
+            // Swap two adjacent characters of a popular name (transposition squat).
+            let base: Vec<char> = corpus[(rng.next() % corpus.len() as u64) as usize]
+                .chars()
+                .collect();
+            let mut c = base.clone();
+            if c.len() > 4 {
+                let p = 1 + (rng.next() as usize % (c.len() - 3));
+                c.swap(p, p + 1);
+            }
+            candidates.push(c.into_iter().collect::<String>());
+        } else {
+            candidates.push(synth_name(&mut rng, i));
+        }
+    }
+    let mut scratch = DlScratch::default();
+    let mut samples = Vec::with_capacity(iterations);
+    let mut flagged = 0;
+    for _ in 0..iterations.max(1) {
+        let t = Instant::now();
+        flagged = candidates
+            .iter()
+            .filter(|c| index.check(c, &mut scratch).is_some())
+            .count();
+        samples.push(elapsed_us(t));
+    }
+    TyposquatBench {
+        corpus_size: corpus.len(),
+        candidates: candidates.len(),
+        flagged,
+        index_build_us,
+        screen: Distribution::from_samples(samples),
+    }
+}
+
+/// A gzip tarball whose single entry expands past the stream cap (highly compressible zeros).
+pub fn bench_archive_bomb(iterations: usize) -> Result<BombBench, LrdError> {
+    let limits = ArchiveLimits::default();
+    let expanded: u64 = limits.max_stream_bytes as u64 + (64 << 20);
+    // Hand-build a tar stream: one header for `package/blob.bin` of `expanded` bytes, then zeros.
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    let mut h = [0u8; 512];
+    let name = b"package/blob.bin";
+    h[..name.len()].copy_from_slice(name);
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[108..116].copy_from_slice(b"0000000\0");
+    h[116..124].copy_from_slice(b"0000000\0");
+    let size = format!("{expanded:011o}\0");
+    h[124..136].copy_from_slice(size.as_bytes());
+    h[136..148].copy_from_slice(b"00000000000\0");
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[148..156].copy_from_slice(b"        ");
+    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    gz.write_all(&h)?;
+    let zeros = vec![0u8; 1 << 20];
+    for _ in 0..(expanded >> 20) {
+        gz.write_all(&zeros)?;
+    }
+    let bytes = gz.finish()?;
+
+    let mut samples = Vec::with_capacity(iterations);
+    let mut rejected = true;
+    let mut error = String::new();
+    for _ in 0..iterations.max(1) {
+        let t = Instant::now();
+        let r = inspect_archive(Ecosystem::Pnpm, &bytes);
+        samples.push(elapsed_us(t));
+        match r {
+            Err(e) => error = e.to_string(),
+            Ok(_) => rejected = false,
+        }
+    }
+    Ok(BombBench {
+        compressed_bytes: bytes.len(),
+        declared_expanded_bytes: expanded,
+        stream_cap_bytes: limits.max_stream_bytes,
+        rejected,
+        error,
+        reject: Distribution::from_samples(samples),
+    })
+}
+
+/// Run every benchmark with the given iteration count.
+pub fn run_bench(iterations: usize) -> Result<BenchReport, LrdError> {
+    Ok(BenchReport {
+        lockfile_diff: bench_lockfile_diff(iterations)?,
+        typosquat: bench_typosquat(iterations),
+        archive_bomb: bench_archive_bomb(iterations.clamp(1, 5))?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_lockfile_is_large_and_injection_is_caught() {
+        let b = bench_lockfile_diff(1).unwrap();
+        assert!(b.head_lines >= 6_000, "head has {} lines", b.head_lines);
+        assert_eq!(b.base_packages, 820);
+        assert_eq!(b.head_packages, 821);
+        assert!(b.injected_detected, "fired: {:?}", b.injected_rules_fired);
+    }
+
+    #[test]
+    fn typosquat_bench_flags_near_misses() {
+        let t = bench_typosquat(1);
+        assert_eq!(t.candidates, 1000);
+        assert!(t.flagged >= 250, "flagged {}", t.flagged);
+    }
+
+    #[test]
+    fn distribution_percentiles() {
+        let d = Distribution::from_samples((1..=100).collect());
+        assert_eq!((d.min_us, d.p50_us, d.p95_us, d.max_us), (1, 51, 95, 100));
+    }
+}

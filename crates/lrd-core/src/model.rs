@@ -1,0 +1,915 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+/// Supported package lockfile ecosystems.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ecosystem {
+    Cargo,
+    Uv,
+    Pnpm,
+    GoSum,
+}
+
+impl Ecosystem {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Uv => "uv",
+            Self::Pnpm => "pnpm",
+            Self::GoSum => "go",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Cargo => "Cargo.lock",
+            Self::Uv => "uv.lock",
+            Self::Pnpm => "pnpm-lock.yaml",
+            Self::GoSum => "go.sum",
+        }
+    }
+}
+
+impl fmt::Display for Ecosystem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Ecosystem {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cargo" | "rust" | "cargo.lock" => Ok(Self::Cargo),
+            "uv" | "pypi" | "python" | "uv.lock" => Ok(Self::Uv),
+            "pnpm" | "npm" | "pnpm-lock.yaml" => Ok(Self::Pnpm),
+            "go" | "gosum" | "go.sum" => Ok(Self::GoSum),
+            other => Err(format!(
+                "unknown ecosystem '{other}' (expected cargo, uv, pnpm, or go)"
+            )),
+        }
+    }
+}
+
+/// Multi-version-safe canonical node key inside a lockfile DAG.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct NodeKey {
+    pub ecosystem: Ecosystem,
+    pub name: String,
+    pub version: String,
+    pub source_key: String,
+}
+
+impl NodeKey {
+    pub fn new(
+        ecosystem: Ecosystem,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        source_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            ecosystem,
+            name: name.into(),
+            version: version.into(),
+            source_key: source_key.into(),
+        }
+    }
+
+    pub fn display_id(&self) -> String {
+        if self.version.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}@{}", self.name, self.version)
+        }
+    }
+}
+
+/// Origin classification for a locked package.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackageSource {
+    OfficialRegistry {
+        url: String,
+    },
+    CustomRegistry {
+        url: String,
+    },
+    TarballUrl {
+        url: String,
+    },
+    Git {
+        url: String,
+        rev: Option<String>,
+        pinned: bool,
+    },
+    Path {
+        path: String,
+    },
+    Workspace,
+}
+
+impl PackageSource {
+    /// Canonical stability key so equivalent official protocols (e.g. Cargo git vs sparse crates.io)
+    /// share the same `source_key` and never cause spurious mutation alerts.
+    ///
+    /// Git identity includes the resolved revision: two commits of one repository are different
+    /// sources (they can coexist in one lockfile, and moving between them changes the code that
+    /// is built), and a pinned commit versus a branch/tag reference is visible in the key.
+    pub fn canonical_key(&self) -> String {
+        match self {
+            Self::OfficialRegistry { .. } => "official".to_string(),
+            Self::CustomRegistry { url } => format!("custom:{url}"),
+            Self::TarballUrl { url } => format!("tarball:{url}"),
+            Self::Git { url, rev, pinned } => match rev {
+                Some(r) if *pinned => format!("git:{url}#{r}"),
+                Some(r) => format!("git:{url}#unpinned:{r}"),
+                None => format!("git:{url}#unpinned"),
+            },
+            Self::Path { path } => format!("path:{path}"),
+            Self::Workspace => "workspace".to_string(),
+        }
+    }
+
+    pub fn is_official_or_workspace(&self) -> bool {
+        matches!(self, Self::OfficialRegistry { .. } | Self::Workspace)
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::OfficialRegistry { url } => format!("official registry ({url})"),
+            Self::CustomRegistry { url } => format!("custom registry ({url})"),
+            Self::TarballUrl { url } => format!("direct tarball URL ({url})"),
+            Self::Git { url, rev, pinned } => match rev {
+                Some(r) if *pinned => format!("git ({url}#{r})"),
+                Some(r) => format!("unpinned git ({url}#{r})"),
+                None => format!("unpinned git ({url})"),
+            },
+            Self::Path { path } => format!("local path ({path})"),
+            Self::Workspace => "workspace".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksumKind {
+    Sha256Hex,
+    Sha512Sri,
+    Sha256Sri,
+    Sha1Hex,
+    GoH1,
+    Opaque,
+}
+
+/// Cryptographic digest attached to a specific locked artifact (e.g. crate, tarball, wheel, sdist, go:zip, go:mod).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactChecksum {
+    pub artifact_key: String,
+    pub kind: ChecksumKind,
+    pub value: String,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepKind {
+    Normal,
+    Dev,
+    Build,
+    Optional,
+    Peer,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DepEdge {
+    pub target_name: String,
+    pub target_version: Option<String>,
+    pub target_key: Option<NodeKey>,
+    pub kind: DepKind,
+    /// Environment marker guarding this edge (uv `marker = "..."`), when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+    /// Resolution instance of the *owner* this edge belongs to (pnpm peer-dependency context,
+    /// e.g. `(react@18.2.0)`). `None` means the edge applies to every instance of the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_instance: Option<String>,
+    /// Resolution instance of the target reached through this edge (pnpm peer context).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_instance: Option<String>,
+}
+
+/// Ecosystem-specific structural metadata captured directly from the lockfile.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LockfileFlags {
+    pub requires_build: bool,
+    pub sdist_only: bool,
+    pub has_wheels: bool,
+    pub has_bin: bool,
+    pub go_mod_only: bool,
+    pub is_pseudo_version: bool,
+    pub conflicting_hashes: Vec<(String, Vec<String>)>,
+    pub tarball_name_mismatch: Option<String>,
+    pub external_artifact_urls: Vec<String>,
+    pub go_replace_target: Option<String>,
+    /// Artifact keys listed in the lockfile without any checksum (e.g. a uv wheel entry with
+    /// no `hash`). Distinguishes "hash removed" from "artifact dropped" in same-version diffs.
+    #[serde(default)]
+    pub unhashed_artifacts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PackageNode {
+    pub key: NodeKey,
+    pub raw_name: String,
+    pub source: PackageSource,
+    pub checksums: BTreeMap<String, ArtifactChecksum>,
+    pub dependencies: Vec<DepEdge>,
+    pub direct: bool,
+    pub flags: LockfileFlags,
+    pub line: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockfileGraph {
+    pub ecosystem: Ecosystem,
+    pub format_version: String,
+    pub roots: Vec<NodeKey>,
+    pub nodes: BTreeMap<NodeKey, PackageNode>,
+    pub parse_warnings: Vec<String>,
+    #[serde(default)]
+    pub replaces: Vec<GoReplace>,
+    /// Go only: every go.mod `require` (module path -> selected version and direct/indirect),
+    /// or `None` when no go.mod accompanied the go.sum.
+    #[serde(default)]
+    pub go_requirements: Option<BTreeMap<String, GoRequirement>>,
+}
+
+/// A go.mod `require` entry: the version selected for a module and whether it is direct.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GoRequirement {
+    pub version: String,
+    pub direct: bool,
+}
+
+/// A go.mod requirement added, removed, re-versioned or switched between direct and indirect.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GoSelectionChange {
+    pub module: String,
+    pub old: Option<GoRequirement>,
+    pub new: Option<GoRequirement>,
+}
+
+/// A go.mod `replace A [vA] => B [vB]` directive (`B` may be a local filesystem path).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GoReplace {
+    pub old_path: String,
+    pub old_version: Option<String>,
+    pub new_path: String,
+    pub new_version: Option<String>,
+}
+
+impl GoReplace {
+    /// Human-readable `A [vA] => B [vB]` form.
+    pub fn describe(&self) -> String {
+        let mut out = self.old_path.clone();
+        if let Some(v) = &self.old_version {
+            out.push(' ');
+            out.push_str(v);
+        }
+        out.push_str(" => ");
+        out.push_str(&self.new_path);
+        if let Some(v) = &self.new_version {
+            out.push(' ');
+            out.push_str(v);
+        }
+        out
+    }
+}
+
+/// A go.mod replace directive introduced (`old == None`) or retargeted between base and head,
+/// or (`activated_for` set) an unchanged directive that became active for a requirement, so
+/// the module built for that requirement becomes the replacement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoReplaceChange {
+    pub old: Option<GoReplace>,
+    pub new: GoReplace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_for: Option<GoSelectionChange>,
+}
+
+impl LockfileGraph {
+    pub fn new(ecosystem: Ecosystem, format_version: impl Into<String>) -> Self {
+        Self {
+            ecosystem,
+            format_version: format_version.into(),
+            roots: Vec::new(),
+            nodes: BTreeMap::new(),
+            parse_warnings: Vec::new(),
+            replaces: Vec::new(),
+            go_requirements: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionDirection {
+    Upgrade,
+    Downgrade,
+    Fork,
+    Sidegrade,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChecksumMutation {
+    pub artifact_key: String,
+    pub old_value: String,
+    pub new_value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddedPackage {
+    pub node: PackageNode,
+    pub intro_path: Vec<String>,
+    pub depth: usize,
+    pub is_new_name: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemovedPackage {
+    pub node: PackageNode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatedPackage {
+    pub name: String,
+    pub old_nodes: Vec<PackageNode>,
+    pub new_nodes: Vec<PackageNode>,
+    pub direction: VersionDirection,
+    pub intro_path: Vec<String>,
+    pub depth: usize,
+    pub transitive_fanout: usize,
+    pub is_patch_or_minor: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MutatedPackage {
+    pub old_node: PackageNode,
+    pub new_node: PackageNode,
+    pub checksum_changes: Vec<ChecksumMutation>,
+    /// Artifact keys that carried a checksum in base but are still locked without one in head.
+    #[serde(default)]
+    pub checksums_removed: Vec<String>,
+    pub source_changed: bool,
+    pub deps_changed: bool,
+    pub intro_path: Vec<String>,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiffSummary {
+    pub base_packages: usize,
+    pub head_packages: usize,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub updated_count: usize,
+    pub mutated_count: usize,
+    pub max_new_depth: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphDiff {
+    pub ecosystem: Ecosystem,
+    pub added: Vec<AddedPackage>,
+    pub removed: Vec<RemovedPackage>,
+    pub updated: Vec<UpdatedPackage>,
+    pub mutated_in_place: Vec<MutatedPackage>,
+    pub summary: DiffSummary,
+    /// Go only: go.mod replace directives introduced or changed in head versus base.
+    #[serde(default)]
+    pub replace_changes: Vec<GoReplaceChange>,
+    /// Go only: go.mod requirement (selection) changes between base and head.
+    #[serde(default)]
+    pub go_selection_changes: Vec<GoSelectionChange>,
+    /// Analysis limits reached while diffing (results past the limit are incomplete).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub const fn upper_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+            Self::Critical => "CRITICAL",
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Severity {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "info" => Ok(Self::Info),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "critical" | "crit" => Ok(Self::Critical),
+            other => Err(format!("unknown severity '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum RuleId {
+    #[serde(rename = "LRD-001")]
+    Lrd001,
+    #[serde(rename = "LRD-002")]
+    Lrd002,
+    #[serde(rename = "LRD-003")]
+    Lrd003,
+    #[serde(rename = "LRD-004")]
+    Lrd004,
+    #[serde(rename = "LRD-005")]
+    Lrd005,
+    #[serde(rename = "LRD-006")]
+    Lrd006,
+    #[serde(rename = "LRD-007")]
+    Lrd007,
+    #[serde(rename = "LRD-008")]
+    Lrd008,
+    #[serde(rename = "LRD-009")]
+    Lrd009,
+    #[serde(rename = "LRD-010")]
+    Lrd010,
+    #[serde(rename = "LRD-011")]
+    Lrd011,
+    #[serde(rename = "LRD-012")]
+    Lrd012,
+}
+
+impl RuleId {
+    pub const ALL: [Self; 12] = [
+        Self::Lrd001,
+        Self::Lrd002,
+        Self::Lrd003,
+        Self::Lrd004,
+        Self::Lrd005,
+        Self::Lrd006,
+        Self::Lrd007,
+        Self::Lrd008,
+        Self::Lrd009,
+        Self::Lrd010,
+        Self::Lrd011,
+        Self::Lrd012,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Lrd001 => "LRD-001",
+            Self::Lrd002 => "LRD-002",
+            Self::Lrd003 => "LRD-003",
+            Self::Lrd004 => "LRD-004",
+            Self::Lrd005 => "LRD-005",
+            Self::Lrd006 => "LRD-006",
+            Self::Lrd007 => "LRD-007",
+            Self::Lrd008 => "LRD-008",
+            Self::Lrd009 => "LRD-009",
+            Self::Lrd010 => "LRD-010",
+            Self::Lrd011 => "LRD-011",
+            Self::Lrd012 => "LRD-012",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Lrd001 => "Checksum Mutation / Atomic Lockfile Swap",
+            Self::Lrd002 => "Source Origin Override / URL-Tarball Injection",
+            Self::Lrd003 => "Newly Introduced Install or Build Hook",
+            Self::Lrd004 => "Registry Transparency / Checksum Integrity Mismatch",
+            Self::Lrd005 => "Fresh Publish Under Freshness Threshold",
+            Self::Lrd006 => "Maintainer Shift / Ownership Takeover",
+            Self::Lrd007 => "Yanked Release or Provenance Regression",
+            Self::Lrd008 => "Damerau-Levenshtein / Confusable Typosquat",
+            Self::Lrd009 => "Dependency Version Downgrade",
+            Self::Lrd010 => "Suspicious Transitive Fan-Out Burst",
+            Self::Lrd011 => "Go Pseudo-Version or Unpinned Git Reference",
+            Self::Lrd012 => "Lockfile Structural or Sdist-Only Downgrade Anomaly",
+        }
+    }
+
+    pub const fn default_severity(self) -> Severity {
+        match self {
+            Self::Lrd001 | Self::Lrd002 | Self::Lrd004 => Severity::Critical,
+            Self::Lrd003 | Self::Lrd006 | Self::Lrd007 | Self::Lrd008 => Severity::High,
+            Self::Lrd005 | Self::Lrd009 | Self::Lrd010 | Self::Lrd011 | Self::Lrd012 => {
+                Severity::Medium
+            }
+        }
+    }
+
+    pub const fn default_weight(self) -> u8 {
+        match self {
+            Self::Lrd004 => 50,
+            Self::Lrd001 => 45,
+            Self::Lrd002 => 40,
+            Self::Lrd008 => 35,
+            Self::Lrd003 | Self::Lrd006 => 30,
+            Self::Lrd007 => 25,
+            Self::Lrd005 | Self::Lrd012 => 20,
+            Self::Lrd009 | Self::Lrd011 => 15,
+            Self::Lrd010 => 10,
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Lrd001 => "A locked package kept the same name and version while its cryptographic digest changed or conflicted.",
+            Self::Lrd002 => "A package was redirected away from an official registry to a direct tarball URL, git source, custom registry, or local override.",
+            Self::Lrd003 => "An archive or lockfile diff introduced or modified install-time or compile-time code execution hooks.",
+            Self::Lrd004 => "The locked checksum failed verification against authoritative registry metadata or signed transparency logs.",
+            Self::Lrd005 => "The locked version was published very recently, inside the zero-day supply-chain risk window.",
+            Self::Lrd006 => "The publisher, maintainer set, or repository owner changed compared to the previously locked version.",
+            Self::Lrd007 => "The version is yanked/deprecated or dropped cryptographic build provenance present on the previous version.",
+            Self::Lrd008 => "A newly added package name closely resembles a high-value ecosystem package or existing repository dependency.",
+            Self::Lrd009 => "An existing dependency moved to a strictly lower version.",
+            Self::Lrd010 => "A patch or minor update pulled in an unusually large burst of new transitive dependencies.",
+            Self::Lrd011 => "A dependency pins an untagged Go pseudo-version or an unpinned git branch/tag.",
+            Self::Lrd012 => "A remote package lacks a cryptographic checksum or downgraded from binary wheels to sdist-only execution.",
+        }
+    }
+}
+
+impl fmt::Display for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl FromStr for RuleId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "LRD-001" => Ok(Self::Lrd001),
+            "LRD-002" => Ok(Self::Lrd002),
+            "LRD-003" => Ok(Self::Lrd003),
+            "LRD-004" => Ok(Self::Lrd004),
+            "LRD-005" => Ok(Self::Lrd005),
+            "LRD-006" => Ok(Self::Lrd006),
+            "LRD-007" => Ok(Self::Lrd007),
+            "LRD-008" => Ok(Self::Lrd008),
+            "LRD-009" => Ok(Self::Lrd009),
+            "LRD-010" => Ok(Self::Lrd010),
+            "LRD-011" => Ok(Self::Lrd011),
+            "LRD-012" => Ok(Self::Lrd012),
+            other => Err(format!("unknown rule id '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransparencyMode {
+    Offline,
+    Bundle,
+    Online,
+}
+
+impl TransparencyMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Bundle => "bundle",
+            Self::Online => "online",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub rule_id: RuleId,
+    pub severity: Severity,
+    pub weight: u8,
+    pub ecosystem: Ecosystem,
+    pub package_name: String,
+    pub package_version: String,
+    pub summary: String,
+    pub evidence: Vec<String>,
+    pub intro_path: Vec<String>,
+    pub line: Option<usize>,
+    pub lockfile_path: Option<String>,
+    pub suppressed: bool,
+    pub suppression_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageRisk {
+    pub ecosystem: Ecosystem,
+    pub name: String,
+    pub version: String,
+    pub score: u8,
+    pub max_severity: Severity,
+    pub finding_count: usize,
+    pub intro_path: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Verdict {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl Verdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub schema_version: String,
+    pub ecosystem: Ecosystem,
+    pub lockfile_path: String,
+    pub transparency_mode: TransparencyMode,
+    pub evaluated_at: String,
+    pub fail_on: Option<Severity>,
+    pub verdict: Verdict,
+    pub overall_score: u8,
+    pub max_severity: Option<Severity>,
+    pub summary: DiffSummary,
+    pub package_risks: Vec<PackageRisk>,
+    pub findings: Vec<Finding>,
+    pub warnings: Vec<String>,
+    /// Per-package transparency log verification outcomes (bundle/online modes).
+    #[serde(default)]
+    pub transparency: TransparencyReport,
+    /// Go only: go.mod requirement changes between base and head (a module newly required
+    /// or dropped, re-versioned, or switched between direct and indirect).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub go_requirement_changes: Vec<GoSelectionChange>,
+    /// Coverage of archive inspection over the locked artifacts of the inspected packages.
+    #[serde(default)]
+    pub archive_coverage: ArchiveCoverage,
+}
+
+/// How many locked artifacts (wheels, sdists, crates, tarballs, module zips) of the added,
+/// updated and changed packages had their archive inspected. Only counted when the evidence
+/// source supplies archives (a bundle, or `--online --fetch-archives`).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveCoverage {
+    /// Locked artifacts whose archive was fetched and inspected.
+    pub inspected: usize,
+    /// Locked artifacts whose archive was not inspected (missing, unfetchable, over a limit,
+    /// beyond a cap, or unmatched to the registry's files).
+    pub not_inspected: usize,
+    /// Package versions for which the evidence bundle holds no archive at all
+    /// (metadata-only entries).
+    #[serde(default)]
+    pub packages_without_archives: usize,
+}
+
+impl ArchiveCoverage {
+    /// Total locked artifacts considered.
+    pub fn total(&self) -> usize {
+        self.inspected.saturating_add(self.not_inspected)
+    }
+
+    /// One-line summary, e.g. `3 of 5 locked artifacts inspected (2 not inspected; 1 package
+    /// version without any archive in the evidence bundle)`; `None` when nothing was counted.
+    pub fn summary_line(&self) -> Option<String> {
+        if self.total() == 0 {
+            return None;
+        }
+        let mut line = format!(
+            "{} of {} locked artifacts inspected ({} not inspected",
+            self.inspected,
+            self.total(),
+            self.not_inspected
+        );
+        if self.packages_without_archives > 0 {
+            line.push_str(&format!(
+                "; {} package version{} without any archive in the evidence bundle",
+                self.packages_without_archives,
+                if self.packages_without_archives == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
+        }
+        line.push(')');
+        Some(line)
+    }
+}
+
+/// Transparency-log verification results surfaced in the report.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TransparencyReport {
+    /// One entry per Go module version checked against the Go checksum database.
+    pub go_sumdb: Vec<GoSumdbCheck>,
+}
+
+/// Outcome of checking one locked Go module version against the Go checksum database.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GoSumdbCheck {
+    pub module: String,
+    pub version: String,
+    /// Name of the trusted verifier key that signed the tree head, when verified.
+    pub verifier: Option<String>,
+    pub tree_size: Option<u64>,
+    /// The signed tree head carried a valid signature from a trusted verifier key and the
+    /// signed lookup record matched every locked hash (`go:zip` and/or `go:mod`).
+    pub note_signature_verified: bool,
+    /// The lookup record was proven to be included in the signed tree (RFC 6962).
+    pub inclusion_verified: bool,
+    /// Locked artifact keys compared against the signed record (`go:zip`, `go:mod`).
+    pub checked_artifacts: Vec<String>,
+    /// Reason verification failed or could not be attempted.
+    pub error: Option<String>,
+}
+
+/// Normalize Python package names per PEP 503 (`lowercase` + collapse runs of `[-_.]+` to `-`).
+pub fn normalize_pep503(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_sep = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_sep && !out.is_empty() {
+                out.push('-');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Extract host (lowercase, port stripped) from an `http://` or `https://` URL.
+///
+/// Deliberately strict: returns `None` (so callers treat the URL as non-official) for anything
+/// a WHATWG/`url`-crate parser could interpret differently, e.g. backslashes (treated as `/`
+/// by browsers, pip and uv), whitespace or control characters, percent-encoding or non-ASCII
+/// in the authority, malformed IPv6 literals, or a non-numeric port. Userinfo is only stripped
+/// up to the last `@` *inside* the authority, which ends at the first `/`, `?`, `#` or `\`.
+pub fn extract_url_host(url: &str) -> Option<String> {
+    if url
+        .chars()
+        .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || !authority.is_ascii() || authority.contains('%') {
+        return None;
+    }
+    let host_port = match authority.rsplit_once('@') {
+        Some((_userinfo, hp)) => hp,
+        None => authority,
+    };
+
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (inner, tail) = after_bracket.split_once(']')?;
+        if inner.is_empty()
+            || !inner
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            ""
+        } else {
+            tail.strip_prefix(':')?
+        };
+        (inner, port)
+    } else {
+        let (h, p) = host_port.split_once(':').unwrap_or((host_port, ""));
+        if h.is_empty()
+            || !h
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return None;
+        }
+        (h, p)
+    };
+    if !port.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_host_extraction_rejects_ambiguous_authorities() {
+        assert_eq!(
+            extract_url_host("https://files.pythonhosted.org/x.whl").as_deref(),
+            Some("files.pythonhosted.org")
+        );
+        assert_eq!(
+            extract_url_host("https://user:pw@Registry.NPMjs.org:443/x").as_deref(),
+            Some("registry.npmjs.org")
+        );
+        assert_eq!(
+            extract_url_host("https://[::1]:8080/x").as_deref(),
+            Some("::1")
+        );
+        // Backslash is treated as a path separator by WHATWG parsers: real host is evil.example.
+        assert_eq!(
+            extract_url_host("https://evil.example\\@files.pythonhosted.org/x.whl"),
+            None
+        );
+        // `@` after the authority (in path / query / fragment) must not be treated as userinfo.
+        assert_eq!(
+            extract_url_host("https://evil.example/@files.pythonhosted.org/x").as_deref(),
+            Some("evil.example")
+        );
+        assert_eq!(
+            extract_url_host("https://evil.example?@files.pythonhosted.org").as_deref(),
+            Some("evil.example")
+        );
+        assert_eq!(
+            extract_url_host("https://evil.example#@files.pythonhosted.org").as_deref(),
+            Some("evil.example")
+        );
+        // Last `@` inside the authority wins.
+        assert_eq!(
+            extract_url_host("https://a@b@files.pythonhosted.org/x").as_deref(),
+            Some("files.pythonhosted.org")
+        );
+        for bad in [
+            "https://evil.example%2f@files.pythonhosted.org/x",
+            "https://files.pythonhosted.org%00.evil.example/x",
+            "https://evil.example @files.pythonhosted.org/x",
+            "https://evil.example\t@files.pythonhosted.org/x",
+            "https://files.python\u{7f}hosted.org/x",
+            " https://files.pythonhosted.org/x",
+            "HTTPS:/files.pythonhosted.org/x",
+            "https:///files.pythonhosted.org/x",
+            "ftp://files.pythonhosted.org/x",
+            "https://[::1/x",
+            "https://files.pythonhosted.org:notaport/x",
+            "https://files.pythonhosted.org\u{3002}/x",
+        ] {
+            assert_eq!(extract_url_host(bad), None, "must reject {bad:?}");
+        }
+        // Scheme is case-insensitive.
+        assert_eq!(
+            extract_url_host("HTTPS://pypi.org/simple").as_deref(),
+            Some("pypi.org")
+        );
+    }
+}

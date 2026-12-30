@@ -1,0 +1,154 @@
+//! Allocation budgets for the diff engine and the typosquat edit distance.
+//!
+//! A per-thread counting allocator measures the peak number of live bytes allocated while a
+//! closure runs, so each test asserts a memory ceiling for a modest synthetic workload.
+
+use lrd_core::diff::diff_graphs;
+use lrd_core::model::Ecosystem;
+use lrd_core::parsers::parse_lockfile;
+use lrd_core::typosquat::{damerau_levenshtein, DlScratch};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+struct Probe;
+
+thread_local! {
+    static CURRENT: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn track(delta: isize) {
+    let _ = CURRENT.try_with(|c| {
+        let v = c.get() + delta;
+        c.set(v);
+        let _ = PEAK.try_with(|p| {
+            if v > p.get() {
+                p.set(v);
+            }
+        });
+    });
+}
+
+unsafe impl GlobalAlloc for Probe {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            track(layout.size() as isize);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        track(-(layout.size() as isize));
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            track(new_size as isize - layout.size() as isize);
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Probe = Probe;
+
+/// Run `f`, returning its output and the peak live bytes it allocated on this thread.
+fn peak_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let start = CURRENT.with(Cell::get);
+    PEAK.with(|p| p.set(start));
+    let out = f();
+    let peak = PEAK.with(Cell::get);
+    (out, usize::try_from(peak - start).unwrap_or(0))
+}
+
+const MIB: usize = 1024 * 1024;
+
+fn checksum(i: usize) -> String {
+    format!("{i:064x}")
+}
+
+/// One root depending on every listed version of `foo`.
+fn many_versions(versions: &[String]) -> String {
+    let mut s = String::from(
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n",
+    );
+    for v in versions {
+        s.push_str(&format!(" \"foo {v}\",\n"));
+    }
+    s.push_str("]\n");
+    for (i, v) in versions.iter().enumerate() {
+        s.push_str(&format!(
+            "\n[[package]]\nname = \"foo\"\nversion = \"{v}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n",
+            checksum(i)
+        ));
+    }
+    s
+}
+
+#[test]
+fn version_pairing_does_not_allocate_the_cartesian_product() {
+    let n = 1500;
+    let olds: Vec<String> = (0..n).map(|i| format!("1.0.{i}")).collect();
+    let news: Vec<String> = (0..n).map(|i| format!("1.1.{i}")).collect();
+    let base = parse_lockfile(Ecosystem::Cargo, &many_versions(&olds), None).unwrap();
+    let head = parse_lockfile(Ecosystem::Cargo, &many_versions(&news), None).unwrap();
+    let (diff, peak) = peak_bytes(|| diff_graphs(&base, &head));
+    assert_eq!(
+        diff.updated.len() + diff.added.len(),
+        n,
+        "every new version is reported"
+    );
+    assert!(peak < 24 * MIB, "pairing peak {} MiB", peak / MIB);
+}
+
+/// A dependency chain `c0 -> c1 -> ... -> c{n-1}`; `last` is the version of the final crate.
+fn chain(n: usize, last: &str) -> String {
+    let mut s = String::from(
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"c0\",\n]\n",
+    );
+    for i in 0..n {
+        let version = if i + 1 == n { last } else { "1.0.0" };
+        s.push_str(&format!(
+            "\n[[package]]\nname = \"c{i}\"\nversion = \"{version}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n",
+            checksum(i)
+        ));
+        if i + 1 < n {
+            s.push_str(&format!("dependencies = [\n \"c{}\",\n]\n", i + 1));
+        }
+    }
+    s
+}
+
+#[test]
+fn shortest_paths_store_predecessors_not_full_paths() {
+    let n = 2500;
+    let base = parse_lockfile(Ecosystem::Cargo, &chain(n, "1.0.0"), None).unwrap();
+    let head = parse_lockfile(Ecosystem::Cargo, &chain(n, "1.0.1"), None).unwrap();
+    let (diff, peak) = peak_bytes(|| diff_graphs(&base, &head));
+    assert_eq!(diff.updated.len(), 1);
+    let u = &diff.updated[0];
+    assert_eq!(u.depth, n, "true depth is preserved");
+    assert!(u.intro_path.len() <= 80, "displayed path is bounded");
+    assert_eq!(u.intro_path.first().map(String::as_str), Some("app"));
+    assert_eq!(
+        u.intro_path.last().map(String::as_str),
+        Some(format!("c{}@1.0.1", n - 1).as_str())
+    );
+    assert!(peak < 24 * MIB, "path peak {} MiB", peak / MIB);
+}
+
+#[test]
+fn edit_distance_uses_rolling_rows() {
+    let a: String = "abcdefghij".repeat(400);
+    let b: String = "abcdefghik".repeat(400);
+    let mut scratch = DlScratch::default();
+    let (d, peak) = peak_bytes(|| damerau_levenshtein(&a, &b, a.len(), &mut scratch));
+    assert_eq!(d, 400);
+    assert!(peak < MIB, "edit distance peak {} KiB", peak / 1024);
+    // Early exit and small inputs are unchanged.
+    assert_eq!(damerau_levenshtein("serde", "sedre", 2, &mut scratch), 1);
+    assert_eq!(damerau_levenshtein("serde", "tokio", 2, &mut scratch), 3);
+}
