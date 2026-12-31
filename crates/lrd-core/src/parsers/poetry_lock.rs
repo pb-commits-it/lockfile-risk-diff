@@ -1,6 +1,6 @@
 use crate::error::LrdError;
 use crate::model::{
-    extract_url_host, normalize_pep503, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
+    extract_https_url_host, normalize_pep503, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
     Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
@@ -417,13 +417,9 @@ fn parse_poetry_source(
     match src.kind.trim().to_ascii_lowercase().as_str() {
         "legacy" => {
             let url = src.url.clone().unwrap_or_default();
-            let is_https = url
-                .split_once("://")
-                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-            if is_https
-                && extract_url_host(&url)
-                    .as_deref()
-                    .is_some_and(|h| OFFICIAL_PYPI_HOSTS.contains(&h))
+            if extract_https_url_host(&url)
+                .as_deref()
+                .is_some_and(|h| OFFICIAL_PYPI_HOSTS.contains(&h))
             {
                 PackageSource::OfficialRegistry { url }
             } else {

@@ -50,8 +50,10 @@ pub fn diff_graphs_with_limits(
     head: &LockfileGraph,
     limits: DiffLimits,
 ) -> GraphDiff {
-    let reclassified = reclassify_sourceless_switches(base, head);
-    let head = reclassified.as_ref().unwrap_or(head);
+    let reclassified_head = reclassify_sourceless_switches(base, head);
+    let head = reclassified_head.as_ref().unwrap_or(head);
+    let reclassified_base = reclassify_workspace_to_official(base, head);
+    let base = reclassified_base.as_ref().unwrap_or(base);
     let mut path_budget = WorkBudget::new(limits.path_edge_budget);
     let intro_paths = compute_shortest_paths(head, &mut path_budget);
 
@@ -430,6 +432,86 @@ fn reclassify_sourceless_switches(
                 node.key = new_key.clone();
                 node.source = PackageSource::Path {
                     path: "(source-less in lockfile)".to_string(),
+                };
+            }
+            for edge in &mut node.dependencies {
+                if let Some(tk) = edge.target_key.as_ref().and_then(|k| remap.get(k)) {
+                    edge.target_key = Some(tk.clone());
+                }
+            }
+            (node.key.clone(), node)
+        })
+        .collect();
+    for root in &mut out.roots {
+        if let Some(new_key) = remap.get(root) {
+            *root = new_key.clone();
+        }
+    }
+    Some(out)
+}
+
+/// Converse of [`reclassify_sourceless_switches`]: if a `base` `Workspace` member (with no
+/// non-workspace counterpart in `base`) is replaced in `head` by an `OfficialRegistry` package
+/// of the same name (and no longer exists as a workspace member in `head`), re-key the `base`
+/// node as `Path` so the diff surfaces the workspace -> public-registry dependency-confusion
+/// switch as `LRD-002`.
+fn reclassify_workspace_to_official(
+    base: &LockfileGraph,
+    head: &LockfileGraph,
+) -> Option<LockfileGraph> {
+    let base_external: HashSet<&str> = base
+        .nodes
+        .values()
+        .filter(|n| !matches!(n.source, PackageSource::Workspace))
+        .map(|n| n.key.name.as_str())
+        .collect();
+    let head_workspace: HashSet<&str> = head
+        .nodes
+        .values()
+        .filter(|n| matches!(n.source, PackageSource::Workspace))
+        .map(|n| n.key.name.as_str())
+        .collect();
+    let head_official: HashSet<&str> = head
+        .nodes
+        .values()
+        .filter(|n| matches!(n.source, PackageSource::OfficialRegistry { .. }))
+        .map(|n| n.key.name.as_str())
+        .collect();
+
+    let mut remap: HashMap<NodeKey, NodeKey> = HashMap::new();
+    for node in base.nodes.values() {
+        let name = node.key.name.as_str();
+        if matches!(node.source, PackageSource::Workspace)
+            && !base_external.contains(name)
+            && !head_workspace.contains(name)
+            && head_official.contains(name)
+        {
+            let source = PackageSource::Path {
+                path: "(former workspace member)".to_string(),
+            };
+            let new_key = NodeKey::new(
+                node.key.ecosystem,
+                node.key.name.clone(),
+                node.key.version.clone(),
+                source.canonical_key(),
+            );
+            remap.insert(node.key.clone(), new_key);
+        }
+    }
+    if remap.is_empty() {
+        return None;
+    }
+
+    let mut out = base.clone();
+    out.nodes = base
+        .nodes
+        .values()
+        .map(|n| {
+            let mut node = n.clone();
+            if let Some(new_key) = remap.get(&node.key) {
+                node.key = new_key.clone();
+                node.source = PackageSource::Path {
+                    path: "(former workspace member)".to_string(),
                 };
             }
             for edge in &mut node.dependencies {

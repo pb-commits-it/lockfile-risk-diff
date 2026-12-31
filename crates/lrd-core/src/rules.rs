@@ -90,55 +90,80 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
             ));
         }
 
-        if m.source_changed
-            && !m.new_node.source.is_official_or_workspace()
-            && !is_trusted_registry_source(&m.new_node.source, &opts.trusted_registries)
-        {
-            // A switch to a local path/directory is Medium (as for newly added path deps);
-            // a new revision of the same git repository is High (as for a newly added git
-            // source: different code under an unchanged version); redirects to remote sources
-            // stay Critical.
-            let same_git_repo = matches!(
-                (&m.old_node.source, &m.new_node.source),
-                (PackageSource::Git { url: a, .. }, PackageSource::Git { url: b, .. }) if a == b
-            );
-            let (severity, weight) = if matches!(m.new_node.source, PackageSource::Path { .. }) {
-                (Severity::Medium, 20)
-            } else if same_git_repo {
-                (Severity::High, 35)
-            } else {
-                (Severity::Critical, 45)
-            };
-            let summary = if same_git_repo {
-                format!(
-                    "Git revision changed in place for {}@{}: {} -> {}",
-                    m.new_node.key.name,
-                    m.new_node.key.version,
-                    m.old_node.source.describe(),
-                    m.new_node.source.describe()
-                )
-            } else {
-                format!(
-                    "Source origin overridden in place for {}@{}: {} -> {}",
-                    m.new_node.key.name,
-                    m.new_node.key.version,
-                    m.old_node.source.describe(),
-                    m.new_node.source.describe()
-                )
-            };
-            findings.push(make_finding(
-                RuleId::Lrd002,
-                severity,
-                weight,
+        if m.source_changed {
+            let handled_by_switch = check_registry_host_switch(
+                &m.old_node.source,
                 &m.new_node,
-                summary,
-                vec![
-                    format!("old source: {}", m.old_node.source.describe()),
-                    format!("new source: {}", m.new_node.source.describe()),
-                ],
                 &m.intro_path,
                 &lf,
-            ));
+                opts,
+                &mut findings,
+            );
+            if !handled_by_switch
+                && !m.new_node.source.is_official_or_workspace()
+                && !is_trusted_registry_source(&m.new_node.source, &opts.trusted_registries)
+            {
+                // A switch to a local path/directory is Medium (as for newly added path deps);
+                // a new revision of the same git repository is High (as for a newly added git
+                // source: different code under an unchanged version); an insecure http:// switch
+                // is High; other redirects to non-official remote sources stay Critical.
+                let same_git_repo = matches!(
+                    (&m.old_node.source, &m.new_node.source),
+                    (PackageSource::Git { url: a, .. }, PackageSource::Git { url: b, .. }) if a == b
+                );
+                let insecure_http =
+                    source_url(&m.new_node.source).is_some_and(is_insecure_http_url);
+                let was_https = source_url(&m.old_node.source).is_some_and(is_https_url);
+                let (severity, weight) = if matches!(m.new_node.source, PackageSource::Path { .. })
+                {
+                    (Severity::Medium, 20)
+                } else if same_git_repo
+                    || (insecure_http
+                        && is_official_host_url(source_url(&m.new_node.source).unwrap_or("")))
+                {
+                    (Severity::High, 35)
+                } else {
+                    (Severity::Critical, 45)
+                };
+                let summary = if same_git_repo {
+                    format!(
+                        "Git revision changed in place for {}@{}: {} -> {}",
+                        m.new_node.key.name,
+                        m.new_node.key.version,
+                        m.old_node.source.describe(),
+                        m.new_node.source.describe()
+                    )
+                } else if insecure_http && was_https {
+                    format!(
+                        "HTTPS-to-HTTP transport downgrade in place for {}@{}: {} -> {}",
+                        m.new_node.key.name,
+                        m.new_node.key.version,
+                        m.old_node.source.describe(),
+                        m.new_node.source.describe()
+                    )
+                } else {
+                    format!(
+                        "Source origin overridden in place for {}@{}: {} -> {}",
+                        m.new_node.key.name,
+                        m.new_node.key.version,
+                        m.old_node.source.describe(),
+                        m.new_node.source.describe()
+                    )
+                };
+                findings.push(make_finding(
+                    RuleId::Lrd002,
+                    severity,
+                    weight,
+                    &m.new_node,
+                    summary,
+                    vec![
+                        format!("old source: {}", m.old_node.source.describe()),
+                        format!("new source: {}", m.new_node.source.describe()),
+                    ],
+                    &m.intro_path,
+                    &lf,
+                ));
+            }
         }
 
         check_node_external_artifacts(&m.new_node, &m.intro_path, &lf, &mut findings);
@@ -285,7 +310,24 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
         let old_required_build = u.old_nodes.iter().any(|n| n.flags.requires_build);
 
         for nn in &u.new_nodes {
-            check_node_source_override(nn, &u.intro_path, &lf, opts, &mut findings);
+            let mut handled_by_switch = false;
+            for on in &u.old_nodes {
+                if on.source.canonical_key() != nn.source.canonical_key()
+                    && check_registry_host_switch(
+                        &on.source,
+                        nn,
+                        &u.intro_path,
+                        &lf,
+                        opts,
+                        &mut findings,
+                    )
+                {
+                    handled_by_switch = true;
+                }
+            }
+            if !handled_by_switch {
+                check_node_source_override(nn, &u.intro_path, &lf, opts, &mut findings);
+            }
             check_node_external_artifacts(nn, &u.intro_path, &lf, &mut findings);
             check_node_conflicting_hashes(nn, &u.intro_path, &lf, &mut findings);
             check_node_unpinned_or_pseudo(nn, &u.intro_path, &lf, &mut findings);
@@ -439,38 +481,94 @@ pub fn evaluate_typosquat_rules_with_budget(
 
     let new_names: Vec<&crate::model::AddedPackage> =
         diff.added.iter().filter(|a| a.is_new_name).collect();
-    for (screened, added) in new_names.iter().enumerate() {
-        let hit = index.check(&added.node.key.name, &mut scratch);
-        if scratch.budget_exhausted() {
-            warnings.push(format!(
-                "LRD-008 typosquat screening stopped after its budget of {budget} comparison units; {} newly added package(s) were not screened",
-                new_names.len() - screened
-            ));
-            break;
-        }
+    let mut unscreened_dl = 0usize;
+    for added in &new_names {
+        let is_registry_sourced = !matches!(
+            added.node.source,
+            PackageSource::Workspace | PackageSource::Path { .. }
+        );
+        // Linear O(len) checks (categorical non-ASCII/grammar, scope, delimiter, skeleton,
+        // token permutation, affix) ALWAYS execute unconditionally outside the DL work budget.
+        let hit =
+            if let Some(fast) = index.check_fast_o_len(&added.node.key.name, is_registry_sourced) {
+                Some(fast)
+            } else if !scratch.budget_exhausted() {
+                let dl = index.check_dl_with_budget(&added.node.key.name, &mut scratch);
+                if scratch.budget_exhausted() {
+                    unscreened_dl += 1;
+                    None
+                } else {
+                    dl
+                }
+            } else {
+                unscreened_dl += 1;
+                None
+            };
+
         if let Some(hit) = hit {
             let origin_label = if hit.from_repo_sibling {
                 "existing repository dependency"
             } else {
                 "popular ecosystem package"
             };
+            let mut evidence = vec![
+                format!("match_kind: {}", hit.kind.describe()),
+                format!("protected_target: {} ({origin_label})", hit.target),
+            ];
+            if let Some(w) = hit.witness {
+                evidence.push(format!("witness: {w}"));
+            }
+            let summary = if matches!(
+                hit.kind,
+                crate::typosquat::TyposquatKind::NonAsciiOrInvalidName
+            ) {
+                format!(
+                    "Non-ASCII or invalid registry package name on {}@{} (target: '{}')",
+                    added.node.key.name, added.node.key.version, hit.target
+                )
+            } else {
+                format!(
+                    "Potential typosquat: newly added {}@{} closely resembles {} '{}'",
+                    added.node.key.name, added.node.key.version, origin_label, hit.target
+                )
+            };
             findings.push(make_finding(
                 RuleId::Lrd008,
                 Severity::High,
                 35,
                 &added.node,
-                format!(
-                    "Potential typosquat: newly added {}@{} closely resembles {} '{}'",
-                    added.node.key.name, added.node.key.version, origin_label, hit.target
-                ),
-                vec![
-                    format!("match_kind: {}", hit.kind.describe()),
-                    format!("protected_target: {} ({origin_label})", hit.target),
-                ],
+                summary,
+                evidence,
                 &added.intro_path,
                 &lf,
             ));
         }
+    }
+
+    if unscreened_dl > 0 {
+        let msg = format!(
+            "LRD-008 typosquat edit-distance screening stopped after its budget of {budget} comparison units; {unscreened_dl} newly added package(s) were not DL-screened (linear checks still ran)"
+        );
+        warnings.push(msg.clone());
+        findings.push(Finding {
+            rule_id: RuleId::Lrd014,
+            severity: Severity::High,
+            weight: 30,
+            ecosystem: diff.ecosystem,
+            package_name: "(typosquat-screening)".to_string(),
+            package_version: "*".to_string(),
+            summary: format!(
+                "Incomplete typosquat screening: edit-distance budget ({budget}) exhausted with {unscreened_dl} unscreened package(s)"
+            ),
+            evidence: vec![msg],
+            intro_path: Vec::new(),
+            intro_path_lines: Vec::new(),
+            line: None,
+            lockfile_path: lf,
+            suppressed: false,
+            suppression_reason: None,
+            non_suppressible: true,
+        });
     }
 
     findings
@@ -1617,18 +1715,40 @@ fn check_maintainer_shift(
     let old_pub = norm_pub(&om.publisher);
     let new_pub = norm_pub(&new_meta.publisher);
 
-    // Strong signals (High): the whole maintainer/owner set was replaced, a publisher outside a
-    // known maintainer set released, or the source repository moved to a different account.
+    // Strong signals (High): full or strictly-majority maintainer takeover, unknown publisher,
+    // repository owner change, HTTPS->HTTP/git:// repo transport downgrade, or unparseable new repo URL.
     let mut high_evidence = Vec::new();
+    let mut high_weight: u8 = 0;
+    // Medium signals: covert co-maintainer addition, 50% rotation with existing publisher, or
+    // dropped repository URL metadata.
+    let mut medium_evidence = Vec::new();
     // Weak signal (Low): only the publishing account differs and no maintainer data exists to
     // tell a co-owner release apart from a takeover (e.g. crates.io `published_by`).
     let mut low_evidence = Vec::new();
 
-    if !old_maint.is_empty() && !new_maint.is_empty() && old_maint.is_disjoint(&new_maint) {
-        high_evidence.push(format!(
-            "maintainer set completely replaced: {:?} -> {:?}",
-            om.maintainers, new_meta.maintainers
-        ));
+    if !old_maint.is_empty() && !new_maint.is_empty() {
+        let removed_count = old_maint.difference(&new_maint).count();
+        let added_count = new_maint.difference(&old_maint).count();
+        if old_maint.is_disjoint(&new_maint) {
+            high_evidence.push(format!(
+                "maintainer set completely replaced: {:?} -> {:?}",
+                om.maintainers, new_meta.maintainers
+            ));
+            high_weight = high_weight.max(30);
+        } else if removed_count * 2 > old_maint.len() && added_count > 0 {
+            high_evidence.push(format!(
+                "majority maintainer takeover ({removed_count} of {} removed, {added_count} added): {:?} -> {:?}",
+                old_maint.len(),
+                om.maintainers,
+                new_meta.maintainers
+            ));
+            high_weight = high_weight.max(30);
+        } else if added_count > 0 {
+            medium_evidence.push(format!(
+                "maintainer set expanded/rotated ({removed_count} removed, {added_count} added): {:?} -> {:?}",
+                om.maintainers, new_meta.maintainers
+            ));
+        }
     }
 
     if let Some(ref np) = new_pub {
@@ -1639,6 +1759,7 @@ fn check_maintainer_shift(
                     high_evidence.push(format!(
                         "new publisher '{shown}' was not in previous maintainer set"
                     ));
+                    high_weight = high_weight.max(30);
                 }
             } else if old_pub.is_some() {
                 low_evidence.push(format!(
@@ -1649,21 +1770,49 @@ fn check_maintainer_shift(
         }
     }
 
-    if let (Some(old_repo), Some(new_repo)) = (&om.repository_url, &new_meta.repository_url) {
-        if let (Some(o_owner), Some(n_owner)) =
-            (extract_repo_owner(old_repo), extract_repo_owner(new_repo))
-        {
-            if o_owner != n_owner {
+    match (&om.repository_url, &new_meta.repository_url) {
+        (Some(old_repo), Some(new_repo)) => {
+            if is_https_url(old_repo)
+                && (is_insecure_http_url(new_repo) || is_plaintext_git_url(new_repo))
+            {
                 high_evidence.push(format!(
-                    "source repository owner shifted: '{o_owner}' -> '{n_owner}'"
+                    "source repository transport downgraded: '{old_repo}' -> '{new_repo}'"
                 ));
+                high_weight = high_weight.max(25);
+            }
+            match (extract_repo_owner(old_repo), extract_repo_owner(new_repo)) {
+                (Some(o_owner), Some(n_owner)) => {
+                    if o_owner != n_owner {
+                        high_evidence.push(format!(
+                            "source repository owner shifted: '{o_owner}' -> '{n_owner}'"
+                        ));
+                        high_weight = high_weight.max(30);
+                    }
+                }
+                (Some(o_owner), None) => {
+                    high_evidence.push(format!(
+                        "source repository URL became unparseable (previously '{o_owner}'): '{new_repo}'"
+                    ));
+                    high_weight = high_weight.max(25);
+                }
+                _ => {}
             }
         }
+        (Some(old_repo), None) => {
+            medium_evidence.push(format!(
+                "source repository metadata removed (previously '{old_repo}')"
+            ));
+        }
+        _ => {}
     }
 
     let (severity, weight, evidence) = if !high_evidence.is_empty() {
+        high_evidence.extend(medium_evidence);
         high_evidence.extend(low_evidence);
-        (Severity::High, 30, high_evidence)
+        (Severity::High, high_weight.max(25), high_evidence)
+    } else if !medium_evidence.is_empty() {
+        medium_evidence.extend(low_evidence);
+        (Severity::Medium, 15, medium_evidence)
     } else if !low_evidence.is_empty() {
         (Severity::Low, 5, low_evidence)
     } else {
@@ -1726,27 +1875,141 @@ fn check_yanked_and_provenance(
 }
 
 fn extract_repo_owner(url: &str) -> Option<String> {
-    let clean = url
-        .trim()
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let clean = trimmed
         .strip_prefix("git+")
-        .unwrap_or(url.trim())
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
         .trim_end_matches(".git");
+
+    // Standard scheme-based URLs: https://, http://, ssh://[user@], git://
     let after_scheme = clean
         .strip_prefix("https://")
+        .or_else(|| clean.strip_prefix("HTTPS://"))
         .or_else(|| clean.strip_prefix("http://"))
-        .or_else(|| clean.strip_prefix("ssh://git@"))?;
-    let mut parts = after_scheme.split('/');
-    let host = parts.next()?.to_ascii_lowercase();
-    let owner = parts.next()?.to_ascii_lowercase();
-    if host.is_empty() || owner.is_empty() {
-        None
-    } else {
-        Some(format!("{host}/{owner}"))
+        .or_else(|| clean.strip_prefix("HTTP://"))
+        .or_else(|| clean.strip_prefix("ssh://"))
+        .or_else(|| clean.strip_prefix("SSH://"))
+        .or_else(|| clean.strip_prefix("git://"))
+        .or_else(|| clean.strip_prefix("GIT://"));
+
+    if let Some(rest) = after_scheme {
+        let mut parts = rest.split('/');
+        let raw_host = parts.next()?;
+        let host = raw_host
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(raw_host)
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let owner = parts.next()?.to_ascii_lowercase();
+        return if host.is_empty() || owner.is_empty() {
+            None
+        } else {
+            Some(format!("{host}/{owner}"))
+        };
+    }
+
+    // SCP-style git URLs: `git@host:owner/repo` (or `user@host:owner/repo`).
+    if let Some((_, after_at)) = clean.split_once('@') {
+        if let Some((raw_host, path)) = after_at.split_once(':') {
+            let host = raw_host.to_ascii_lowercase();
+            let owner = path
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !host.is_empty()
+                && !owner.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            {
+                return Some(format!("{host}/{owner}"));
+            }
+        }
+    }
+
+    None
+}
+
+fn strip_registry_scheme_prefix(url: &str) -> &str {
+    let trimmed = url.trim();
+    trimmed
+        .strip_prefix("sparse+")
+        .or_else(|| trimmed.strip_prefix("registry+"))
+        .or_else(|| trimmed.strip_prefix("git+"))
+        .unwrap_or(trimmed)
+}
+
+fn is_insecure_http_url(url: &str) -> bool {
+    let bare = strip_registry_scheme_prefix(url);
+    bare.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+fn is_https_url(url: &str) -> bool {
+    let bare = strip_registry_scheme_prefix(url);
+    bare.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn is_plaintext_git_url(url: &str) -> bool {
+    let bare = strip_registry_scheme_prefix(url);
+    bare.get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("git://"))
+}
+
+fn source_url(source: &PackageSource) -> Option<&str> {
+    match source {
+        PackageSource::OfficialRegistry { url }
+        | PackageSource::CustomRegistry { url }
+        | PackageSource::TarballUrl { url }
+        | PackageSource::Git { url, .. } => Some(url.as_str()),
+        PackageSource::Path { .. } | PackageSource::Workspace => None,
     }
 }
 
-/// Host of a registry URL, tolerating Cargo `registry+` / `sparse+` prefixes.
-fn registry_host(url: &str) -> Option<String> {
+fn is_official_host_url(url: &str) -> bool {
+    let bare = strip_registry_scheme_prefix(url);
+    crate::model::extract_url_host(bare)
+        .as_deref()
+        .is_some_and(|h| {
+            matches!(
+                h,
+                "registry.npmjs.org"
+                    | "registry.yarnpkg.com"
+                    | "pypi.org"
+                    | "files.pythonhosted.org"
+                    | "pypi.python.org"
+                    | "index.crates.io"
+                    | "proxy.golang.org"
+            )
+        })
+}
+
+/// Host of an HTTPS registry URL, tolerating Cargo `registry+` / `sparse+` prefixes.
+/// Rejects `http://` and ambiguous authorities.
+fn https_registry_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let bare = trimmed
+        .strip_prefix("sparse+")
+        .or_else(|| trimmed.strip_prefix("registry+"))
+        .unwrap_or(trimmed);
+    if bare.contains('\\') || bare.contains('@') {
+        return None;
+    }
+    crate::model::extract_https_url_host(bare)
+}
+
+/// Host of any `http://` or `https://` registry URL for cross-host comparison.
+fn any_registry_host(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let bare = trimmed
         .strip_prefix("sparse+")
@@ -1759,23 +2022,154 @@ fn registry_host(url: &str) -> Option<String> {
 }
 
 /// Whether a `CustomRegistry` source points at a host listed in policy `trusted_registries`
-/// (entries may be bare hosts or full registry URLs).
+/// over HTTPS (entries may be bare hosts or full HTTPS registry URLs). Plaintext `http://`
+/// sources are NEVER treated as trusted.
 pub fn is_trusted_registry_source(source: &PackageSource, trusted: &[String]) -> bool {
     let PackageSource::CustomRegistry { url } = source else {
         return false;
     };
-    let Some(host) = registry_host(url) else {
+    let Some(host) = https_registry_host(url) else {
         return false;
     };
     trusted.iter().any(|t| {
         let t = t.trim();
         let want = if t.contains("://") {
-            registry_host(t)
+            https_registry_host(t)
         } else {
             Some(t.trim_end_matches('/').to_ascii_lowercase())
         };
         want.is_some_and(|w| !w.is_empty() && w == host)
     })
+}
+
+/// Evaluate generalized dependency-confusion switches, registry-host switches, and HTTPS -> HTTP
+/// transport downgrades across both version updates and in-place mutations.
+///
+/// Returns `true` when this function emitted a specific switch/downgrade finding covering
+/// `new_node.source` (preventing duplicate generic `check_node_source_override` findings).
+fn check_registry_host_switch(
+    old_source: &PackageSource,
+    new_node: &PackageNode,
+    intro_path: &[String],
+    lf: &Option<String>,
+    opts: &AuditOptions,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    match (old_source, &new_node.source) {
+        // 1. Generalized dependency confusion: ANY non-official source moving to OfficialRegistry
+        //    under the same package name is High LRD-002 regardless of `trusted_registries`.
+        (
+            PackageSource::CustomRegistry { .. }
+            | PackageSource::Git { .. }
+            | PackageSource::TarballUrl { .. }
+            | PackageSource::Path { .. },
+            PackageSource::OfficialRegistry { url },
+        ) => {
+            findings.push(make_finding(
+                RuleId::Lrd002,
+                Severity::High,
+                35,
+                new_node,
+                format!(
+                    "Potential dependency confusion: {}@{} switched from {} to official registry ({url})",
+                    new_node.key.name,
+                    new_node.key.version,
+                    old_source.describe()
+                ),
+                vec![
+                    format!("old source: {}", old_source.describe()),
+                    format!("new source: {}", new_node.source.describe()),
+                ],
+                intro_path,
+                lf,
+            ));
+            true
+        }
+        // 2. HTTPS -> HTTP downgrade onto an official or previously-HTTPS host.
+        (old_s, new_s)
+            if source_url(old_s).is_some_and(is_https_url)
+                && source_url(new_s).is_some_and(is_insecure_http_url) =>
+        {
+            let new_url = source_url(new_s).unwrap_or("");
+            findings.push(make_finding(
+                RuleId::Lrd002,
+                Severity::High,
+                35,
+                new_node,
+                format!(
+                    "HTTPS-to-HTTP transport downgrade on {}@{} ({new_url})",
+                    new_node.key.name, new_node.key.version
+                ),
+                vec![
+                    format!("old source: {}", old_s.describe()),
+                    format!("new source: {}", new_s.describe()),
+                ],
+                intro_path,
+                lf,
+            ));
+            true
+        }
+        // 3. OfficialRegistry -> CustomRegistry (trusted host gets Medium audit notice; untrusted
+        //    or insecure HTTP falls through to generic High/Critical override check).
+        (PackageSource::OfficialRegistry { .. }, PackageSource::CustomRegistry { url })
+            if !is_insecure_http_url(url)
+                && is_trusted_registry_source(&new_node.source, &opts.trusted_registries) =>
+        {
+            findings.push(make_finding(
+                RuleId::Lrd002,
+                Severity::Medium,
+                20,
+                new_node,
+                format!(
+                    "Registry switch: {}@{} moved from official registry to trusted custom registry ({url})",
+                    new_node.key.name, new_node.key.version
+                ),
+                vec![
+                    format!("old source: {}", old_source.describe()),
+                    format!("new source: {}", new_node.source.describe()),
+                ],
+                intro_path,
+                lf,
+            ));
+            true
+        }
+        // 4. CustomRegistry(host_a) -> CustomRegistry(host_b) with host_a != host_b.
+        (
+            PackageSource::CustomRegistry { url: old_u },
+            PackageSource::CustomRegistry { url: new_u },
+        ) if !is_insecure_http_url(new_u) => {
+            let old_h = any_registry_host(old_u);
+            let new_h = any_registry_host(new_u);
+            if old_h != new_h {
+                let both_trusted = is_trusted_registry_source(old_source, &opts.trusted_registries)
+                    && is_trusted_registry_source(&new_node.source, &opts.trusted_registries);
+                if both_trusted {
+                    findings.push(make_finding(
+                        RuleId::Lrd002,
+                        Severity::Medium,
+                        20,
+                        new_node,
+                        format!(
+                            "Registry host switch between trusted registries on {}@{}: {} -> {}",
+                            new_node.key.name,
+                            new_node.key.version,
+                            old_h.as_deref().unwrap_or(old_u),
+                            new_h.as_deref().unwrap_or(new_u)
+                        ),
+                        vec![
+                            format!("old source: {}", old_source.describe()),
+                            format!("new source: {}", new_node.source.describe()),
+                        ],
+                        intro_path,
+                        lf,
+                    ));
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn check_node_source_override(
@@ -1785,6 +2179,30 @@ fn check_node_source_override(
     opts: &AuditOptions,
     findings: &mut Vec<Finding>,
 ) {
+    // Plaintext http:// registry, tarball, or git URLs are ALWAYS High LRD-002 (weight 35),
+    // even for official hosts or hosts listed in `trusted_registries`.
+    if let Some(url) = source_url(&node.source) {
+        if is_insecure_http_url(url) {
+            let mut ev = vec![format!("insecure plaintext HTTP URL: {url}")];
+            if let Some(ref mismatch) = node.flags.tarball_name_mismatch {
+                ev.push(mismatch.clone());
+            }
+            findings.push(make_finding(
+                RuleId::Lrd002,
+                Severity::High,
+                35,
+                node,
+                format!(
+                    "Insecure plaintext HTTP source on {}@{} ({url})",
+                    node.key.name, node.key.version
+                ),
+                ev,
+                intro_path,
+                lf,
+            ));
+            return;
+        }
+    }
     if is_trusted_registry_source(&node.source, &opts.trusted_registries) {
         return;
     }
@@ -1880,19 +2298,40 @@ fn check_node_external_artifacts(
     findings: &mut Vec<Finding>,
 ) {
     if !node.flags.external_artifact_urls.is_empty() {
+        let all_http_official = node
+            .flags
+            .external_artifact_urls
+            .iter()
+            .all(|u| is_insecure_http_url(u) && is_official_host_url(u));
+        let (sev, weight, summary) = if all_http_official {
+            (
+                Severity::High,
+                35,
+                format!(
+                    "Insecure plaintext HTTP artifact URL on {}@{}",
+                    node.key.name, node.key.version
+                ),
+            )
+        } else {
+            (
+                Severity::Critical,
+                45,
+                format!(
+                    "External non-registry artifact URL on {}@{}",
+                    node.key.name, node.key.version
+                ),
+            )
+        };
         findings.push(make_finding(
             RuleId::Lrd002,
-            Severity::Critical,
-            45,
+            sev,
+            weight,
             node,
-            format!(
-                "External non-registry artifact URL on {}@{}",
-                node.key.name, node.key.version
-            ),
+            summary,
             node.flags
                 .external_artifact_urls
                 .iter()
-                .map(|u| format!("artifact URL outside official registry: {u}"))
+                .map(|u| format!("artifact URL outside HTTPS official registry: {u}"))
                 .collect(),
             intro_path,
             lf,
@@ -2821,6 +3260,176 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn lrd006_majority_takeover_rotation_scp_unparseable_and_removed_repo() {
+        // Majority takeover (2 of 3 replaced, existing publisher) -> High.
+        assert_eq!(
+            lrd006_severity(
+                maint_meta("alice", &["alice", "bob", "carol"], None),
+                maint_meta("alice", &["alice", "mallory", "eve"], None)
+            ),
+            Some(Severity::High)
+        );
+        // 2-maintainer project swapping 1 maintainer while existing maintainer publishes -> Medium.
+        assert_eq!(
+            lrd006_severity(
+                maint_meta("alice", &["alice", "bob"], None),
+                maint_meta("alice", &["alice", "carol"], None)
+            ),
+            Some(Severity::Medium)
+        );
+        // SCP repository owner shift -> High.
+        assert_eq!(
+            lrd006_severity(
+                maint_meta("alice", &[], Some("https://code.example/org/pkg")),
+                maint_meta("alice", &[], Some("git@code.example:evil/pkg.git"))
+            ),
+            Some(Severity::High)
+        );
+        // Same owner across HTTPS and SCP -> no finding.
+        assert_eq!(
+            lrd006_severity(
+                maint_meta("alice", &[], Some("https://code.example/org/pkg")),
+                maint_meta("alice", &[], Some("git@code.example:org/pkg.git"))
+            ),
+            None
+        );
+        // Unparseable new repository URL -> High.
+        assert_eq!(
+            lrd006_severity(
+                maint_meta("alice", &[], Some("https://code.example/org/pkg")),
+                maint_meta("alice", &[], Some("not a valid url"))
+            ),
+            Some(Severity::High)
+        );
+        // HTTPS -> HTTP or git:// repo transport downgrade -> High.
+        assert_eq!(
+            lrd006_severity(
+                maint_meta("alice", &[], Some("https://code.example/org/pkg")),
+                maint_meta("alice", &[], Some("git://code.example/org/pkg"))
+            ),
+            Some(Severity::High)
+        );
+        // Repository URL dropped completely (`Some -> None`) -> Medium.
+        assert_eq!(
+            lrd006_severity(
+                maint_meta("alice", &[], Some("https://code.example/org/pkg")),
+                maint_meta("alice", &[], None)
+            ),
+            Some(Severity::Medium)
+        );
+    }
+
+    #[test]
+    fn http_official_host_and_generalized_dependency_confusion_and_typosquat_budget_fail_closed() {
+        // 1. Plaintext http:// on official npm host (new package AND https->http downgrade).
+        let base_empty = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\npackages: {}\nsnapshots: {}\n";
+        let head_http = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      left-pad:\n        specifier: 1.3.0\n        version: 1.3.0\npackages:\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-aaa, tarball: 'http://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz'}\nsnapshots:\n  left-pad@1.3.0: {}\n";
+        let r_new = crate::audit_lockfile_diff(
+            Ecosystem::Pnpm,
+            base_empty,
+            head_http,
+            None,
+            None,
+            &AuditOptions::new("pnpm-lock.yaml", 1_798_632_000),
+        )
+        .unwrap();
+        assert_eq!(r_new.verdict, Verdict::Fail);
+        assert!(r_new
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RuleId::Lrd002 && f.severity == Severity::High));
+
+        let base_https = head_http.replace("http://", "https://");
+        let r_down = crate::audit_lockfile_diff(
+            Ecosystem::Pnpm,
+            &base_https,
+            head_http,
+            None,
+            None,
+            &AuditOptions::new("pnpm-lock.yaml", 1_798_632_000),
+        )
+        .unwrap();
+        assert_eq!(r_down.verdict, Verdict::Fail);
+        assert!(r_down
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RuleId::Lrd002 && f.severity == Severity::High));
+
+        // 2. Trusted host over plaintext http:// is STILL rejected as High LRD-002.
+        assert!(!is_trusted_registry_source(
+            &PackageSource::CustomRegistry {
+                url: "http://npm.internal.example/".to_string()
+            },
+            &["npm.internal.example".to_string()]
+        ));
+
+        // 3. Generalized dependency confusion: CustomRegistry / Git / Path -> OfficialRegistry.
+        let cargo_from_src = |ver: &str, src: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"corp-lib\"]\n\n[[package]]\nname = \"corp-lib\"\nversion = \"{ver}\"\n{src}checksum = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+            )
+        };
+        let official = "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        let custom = "source = \"sparse+https://cargo.internal.example/index/\"\n";
+        let git_src = "source = \"git+https://code.example/org/corp-lib.git#1111111111111111111111111111111111111111\"\n";
+        for old_src in [custom, git_src] {
+            let mut o = AuditOptions::new("Cargo.lock", 1_798_632_000);
+            o.trusted_registries
+                .push("cargo.internal.example".to_string());
+            let r = crate::audit_lockfile_diff(
+                Ecosystem::Cargo,
+                &cargo_from_src("1.0.0", old_src),
+                &cargo_from_src("1.0.1", official),
+                None,
+                None,
+                &o,
+            )
+            .unwrap();
+            assert_eq!(r.verdict, Verdict::Fail);
+            assert!(
+                r.findings
+                    .iter()
+                    .any(|f| f.rule_id == RuleId::Lrd002 && f.severity == Severity::High),
+                "expected High LRD-002 dependency confusion: {:#?}",
+                r.findings
+            );
+        }
+
+        // 4. Budget exhaustion emits non-suppressible High LRD-014 (Verdict::Fail).
+        let base_g = crate::parsers::parse_lockfile(
+            Ecosystem::Cargo,
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            None,
+        )
+        .unwrap();
+        let mut head_s = String::from(
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n",
+        );
+        for i in 0..20 {
+            head_s.push_str(&format!(" \"decoy-{i:03}\",\n"));
+        }
+        head_s.push_str("]\n");
+        for i in 0..20 {
+            head_s.push_str(&format!(
+                "\n[[package]]\nname = \"decoy-{i:03}\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{i:064x}\"\n"
+            ));
+        }
+        let head_g = crate::parsers::parse_lockfile(Ecosystem::Cargo, &head_s, None).unwrap();
+        let diff = crate::diff::diff_graphs(&base_g, &head_g);
+        let opts = AuditOptions::new("Cargo.lock", 1_798_632_000);
+        let mut warnings = Vec::new();
+        let fs = evaluate_typosquat_rules_with_budget(&base_g, &diff, &opts, 25, &mut warnings);
+        let lrd14 = fs
+            .iter()
+            .find(|f| f.rule_id == RuleId::Lrd014)
+            .expect("budget exhaustion must emit LRD-014");
+        assert_eq!(lrd14.severity, Severity::High);
+        assert!(lrd14.non_suppressible);
+        let rep = build_report(&diff, fs, warnings, &opts);
+        assert_eq!(rep.verdict, Verdict::Fail);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use crate::error::LrdError;
 use crate::json_guard::{scan_and_collect_package_lines, MAX_JSON_DEPTH};
 use crate::model::{
-    extract_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, LockfileFlags,
-    LockfileGraph, NodeKey, PackageNode, PackageSource,
+    extract_https_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem,
+    LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
 use crate::parsers::pnpm_lock::check_tarball_name_mismatch;
@@ -595,10 +595,9 @@ fn classify_npm_package(
         }
     }
 
-    if is_https
-        && extract_url_host(url)
-            .as_deref()
-            .is_some_and(|h| OFFICIAL_NPM_HOSTS.contains(&h))
+    if extract_https_url_host(url)
+        .as_deref()
+        .is_some_and(|h| OFFICIAL_NPM_HOSTS.contains(&h))
     {
         return (
             PackageSource::OfficialRegistry {

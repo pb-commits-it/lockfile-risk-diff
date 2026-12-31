@@ -1,6 +1,6 @@
 use crate::error::LrdError;
 use crate::model::{
-    extract_url_host, normalize_pep503, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
+    extract_https_url_host, normalize_pep503, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
     Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
@@ -306,7 +306,7 @@ fn parse_uv_artifact(
 }
 
 pub(crate) fn is_official_pypi_url(url: &str) -> bool {
-    extract_url_host(url)
+    extract_https_url_host(url)
         .as_deref()
         .is_some_and(|h| OFFICIAL_PYPI_HOSTS.contains(&h))
 }

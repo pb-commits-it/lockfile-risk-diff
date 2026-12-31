@@ -1,7 +1,7 @@
 use crate::error::LrdError;
 use crate::model::{
-    extract_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, LockfileFlags,
-    LockfileGraph, NodeKey, PackageNode, PackageSource,
+    extract_https_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem,
+    LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -526,7 +526,7 @@ fn classify_pnpm_resolution(
         if let Some(mismatch) = check_tarball_name_mismatch(pkg_name, tb) {
             flags.tarball_name_mismatch = Some(mismatch);
         }
-        let official = extract_url_host(tb)
+        let official = extract_https_url_host(tb)
             .as_deref()
             .is_some_and(|h| OFFICIAL_NPM_HOSTS.contains(&h));
         if official {

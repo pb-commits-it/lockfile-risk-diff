@@ -967,6 +967,16 @@ pub fn normalize_pep503(name: &str) -> String {
     out
 }
 
+/// Extract host (lowercase, port stripped) strictly from an `https://` URL, rejecting `http://`
+/// and every other scheme while preserving all strict authority checks of [`extract_url_host`].
+pub fn extract_https_url_host(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    extract_url_host(url)
+}
+
 /// Extract host (lowercase, port stripped) from an `http://` or `https://` URL.
 ///
 /// Deliberately strict: returns `None` (so callers treat the URL as non-official) for anything
@@ -1089,5 +1099,20 @@ mod tests {
             extract_url_host("HTTPS://pypi.org/simple").as_deref(),
             Some("pypi.org")
         );
+        // HTTPS-only host extraction rejects plaintext http:// while accepting https://.
+        assert_eq!(
+            extract_https_url_host("https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz")
+                .as_deref(),
+            Some("registry.npmjs.org")
+        );
+        assert_eq!(
+            extract_https_url_host("HTTPS://files.pythonhosted.org/x.whl").as_deref(),
+            Some("files.pythonhosted.org")
+        );
+        assert_eq!(
+            extract_https_url_host("http://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"),
+            None
+        );
+        assert_eq!(extract_https_url_host("HTTP://pypi.org/simple"), None);
     }
 }

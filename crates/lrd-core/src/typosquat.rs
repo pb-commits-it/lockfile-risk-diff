@@ -2,7 +2,8 @@ use crate::corpus::builtin_corpus;
 use crate::model::{normalize_pep503, Ecosystem, RegistryFamily};
 use std::collections::{HashMap, HashSet};
 
-/// Classification of how a candidate package name resembles a protected target.
+/// Classification of how a candidate package name resembles a protected target or violates
+/// registry identifier grammar.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum TyposquatKind {
     DamerauLevenshtein { distance: usize },
@@ -10,6 +11,8 @@ pub enum TyposquatKind {
     HomoglyphConfusable,
     AffixComboSquat,
     ScopeConfusion,
+    TokenPermutation,
+    NonAsciiOrInvalidName,
     GoNamespaceSquat,
 }
 
@@ -22,18 +25,23 @@ impl TyposquatKind {
             Self::DelimiterConfusion => "delimiter removal/swap confusion".to_string(),
             Self::HomoglyphConfusable => "visual homoglyph/confusable skeleton match".to_string(),
             Self::AffixComboSquat => "ecosystem affix/combo-squat".to_string(),
-            Self::ScopeConfusion => "npm scope/unscoped confusion".to_string(),
+            Self::ScopeConfusion => "npm scope confusion / scope typosquat".to_string(),
+            Self::TokenPermutation => "delimiter token-permutation squat".to_string(),
+            Self::NonAsciiOrInvalidName => {
+                "non-ASCII or invalid registry package identifier".to_string()
+            }
             Self::GoNamespaceSquat => "Go module org/repo namespace squat".to_string(),
         }
     }
 }
 
-/// Detected typosquat match against a corpus package or existing repository sibling.
+/// Detected typosquat match against a corpus package, repository sibling, or registry name grammar.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct TyposquatMatch {
     pub target: String,
     pub from_repo_sibling: bool,
     pub kind: TyposquatKind,
+    pub witness: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,15 +82,19 @@ fn hist_l1(a: &CharHist, b: &CharHist) -> usize {
         .sum()
 }
 
-/// Fast indexed typosquat matcher backed by HashSet exact lookup, collapsed/skeleton maps,
-/// length-bucketed Damerau-Levenshtein scanning, and reusable scratch buffers.
+/// Fast indexed typosquat matcher backed by HashSet exact lookup, collapsed/skeleton/token maps,
+/// length-bucketed scope and Damerau-Levenshtein scanning, and reusable scratch buffers.
 pub struct TyposquatIndex {
     ecosystem: Ecosystem,
     exact: HashSet<String>,
     by_collapsed: HashMap<String, usize>,
     by_skeleton: HashMap<String, usize>,
+    by_sorted_tokens: HashMap<String, usize>,
     by_leaf: HashMap<String, Vec<usize>>,
     by_len: HashMap<usize, Vec<usize>>,
+    /// Scoped npm targets indexed by scope-body character length (excluding leading `@`) so
+    /// out-of-budget scope similarity stays strictly length-pruned and linear.
+    by_scope_len: HashMap<usize, Vec<usize>>,
     targets: Vec<TargetEntry>,
 }
 
@@ -118,7 +130,7 @@ impl DlScratch {
         }
     }
 
-    /// Whether the budget ran out; screening results after that point are incomplete.
+    /// Whether the budget ran out; DL screening results after that point are incomplete.
     pub fn budget_exhausted(&self) -> bool {
         self.exhausted
     }
@@ -213,8 +225,10 @@ impl TyposquatIndex {
             exact: HashSet::new(),
             by_collapsed: HashMap::new(),
             by_skeleton: HashMap::new(),
+            by_sorted_tokens: HashMap::new(),
             by_leaf: HashMap::new(),
             by_len: HashMap::new(),
+            by_scope_len: HashMap::new(),
             targets: Vec::new(),
         };
 
@@ -250,8 +264,17 @@ impl TyposquatIndex {
         if skeleton.len() >= 4 {
             self.by_skeleton.entry(skeleton.clone()).or_insert(idx);
         }
+        if let Some(tok_key) = sorted_delimiter_tokens(&leaf_name) {
+            self.by_sorted_tokens.entry(tok_key).or_insert(idx);
+        }
         self.by_leaf.entry(leaf_name.clone()).or_default().push(idx);
         self.by_len.entry(char_len).or_default().push(idx);
+        if self.ecosystem.registry_family() == RegistryFamily::Npm {
+            if let Some(ref scope) = scope_or_org {
+                let body_len = scope.trim_start_matches('@').chars().count();
+                self.by_scope_len.entry(body_len).or_default().push(idx);
+            }
+        }
 
         self.targets.push(TargetEntry {
             raw: raw.to_string(),
@@ -264,10 +287,122 @@ impl TyposquatIndex {
         });
     }
 
-    /// Screen a newly added package name against the corpus and repository siblings.
-    ///
-    /// Returns `None` without screening once `scratch`'s work budget is exhausted.
+    /// Screen a newly added package name using both linear O(len) checks (unconditional) and
+    /// budgeted Damerau-Levenshtein scanning.
     pub fn check(&self, candidate: &str, scratch: &mut DlScratch) -> Option<TyposquatMatch> {
+        if let Some(fast) = self.check_fast_o_len(candidate, true) {
+            return Some(fast);
+        }
+        self.check_dl_with_budget(candidate, scratch)
+    }
+
+    /// Linear-time O(name length) screening that runs unconditionally outside `DlScratch`'s work
+    /// budget:
+    /// 1. Categorical non-ASCII / control / registry-grammar rejection with `U+XXXX` witnesses;
+    /// 2. Exact protected-corpus short-circuit;
+    /// 3. Bidirectional npm scope confusion & length-pruned scope-name similarity;
+    /// 4. Delimiter collapse lookup;
+    /// 5. Confusable skeleton lookup;
+    /// 6. Delimiter token-permutation lookup;
+    /// 7. Affix / combo-squat lookup (and Go org combo/skeleton lookup).
+    pub fn check_fast_o_len(
+        &self,
+        candidate: &str,
+        is_registry_sourced: bool,
+    ) -> Option<TyposquatMatch> {
+        // 1. Categorical ASCII & registry name-grammar rejection for registry-sourced names.
+        if is_registry_sourced {
+            if let Some(hit) = self.check_non_ascii_or_invalid_name(candidate) {
+                return Some(hit);
+            }
+        }
+
+        let lower = canonical_for_match(self.ecosystem, candidate);
+        if lower.is_empty() || self.exact.contains(&lower) {
+            return None;
+        }
+
+        let (cand_ns, cand_leaf) = split_namespace(self.ecosystem, &lower);
+
+        // Go O(len) fast checks: org combo-squat & org confusable skeleton for matching repo leaf.
+        if self.ecosystem.registry_family() == RegistryFamily::Go {
+            return self.check_go_fast(&lower, cand_ns.as_deref(), &cand_leaf);
+        }
+
+        // 3. Bidirectional npm scope confusion & length-pruned scope-name similarity
+        //    (checked BEFORE leaf-only checks so `@babe1/core` maps to `@babel/core`, never `cors`).
+        if self.ecosystem.registry_family() == RegistryFamily::Npm {
+            if let Some(ref ns) = cand_ns {
+                if ns == "@types" {
+                    return None;
+                }
+                if let Some(m) = self.check_npm_scope_confusion(ns, &cand_leaf) {
+                    return Some(m);
+                }
+            } else if let Some(m) = self.check_unscoped_impersonating_scoped(&lower) {
+                return Some(m);
+            }
+        }
+
+        let cand_collapsed = collapse_delimiters(&cand_leaf);
+        let cand_skeleton = confusable_skeleton(&cand_collapsed);
+
+        // 4. Delimiter collapse exact match (`crossenv` -> `cross-env`, `rustdecimal` -> `rust_decimal`).
+        if cand_collapsed.len() >= 4 {
+            if let Some(&idx) = self.by_collapsed.get(&cand_collapsed) {
+                let t = &self.targets[idx];
+                if t.leaf_name != cand_leaf && !is_same_namespace(&cand_ns, &t.scope_or_org) {
+                    return Some(TyposquatMatch {
+                        target: t.raw.clone(),
+                        from_repo_sibling: t.from_sibling,
+                        kind: TyposquatKind::DelimiterConfusion,
+                        witness: None,
+                    });
+                }
+            }
+        }
+
+        // 5. Visual homoglyph / confusable skeleton match (`l0dash` -> `lodash`).
+        if cand_skeleton.len() >= 4 {
+            if let Some(&idx) = self.by_skeleton.get(&cand_skeleton) {
+                let t = &self.targets[idx];
+                if t.leaf_name != cand_leaf && !is_same_namespace(&cand_ns, &t.scope_or_org) {
+                    return Some(TyposquatMatch {
+                        target: t.raw.clone(),
+                        from_repo_sibling: t.from_sibling,
+                        kind: TyposquatKind::HomoglyphConfusable,
+                        witness: Some(format!("confusable skeleton '{cand_skeleton}'")),
+                    });
+                }
+            }
+        }
+
+        // 6. Delimiter token-permutation match (`env-cross` -> `cross-env`, `stream-map` -> `map-stream`).
+        if let Some(tok_key) = sorted_delimiter_tokens(&cand_leaf) {
+            if let Some(&idx) = self.by_sorted_tokens.get(&tok_key) {
+                let t = &self.targets[idx];
+                if t.leaf_name != cand_leaf && !is_same_namespace(&cand_ns, &t.scope_or_org) {
+                    return Some(TyposquatMatch {
+                        target: t.raw.clone(),
+                        from_repo_sibling: t.from_sibling,
+                        kind: TyposquatKind::TokenPermutation,
+                        witness: Some(format!("reordered tokens match '{}'", t.raw)),
+                    });
+                }
+            }
+        }
+
+        // 7. Affix / combo-squat (`python-requests` -> `requests`, `flatmap-stream` -> `map-stream`).
+        self.check_affix_combo(&cand_leaf, &cand_ns)
+    }
+
+    /// Budgeted Damerau-Levenshtein scan over length-bucketed targets. Returns `None` once
+    /// `scratch`'s work budget is exhausted.
+    pub fn check_dl_with_budget(
+        &self,
+        candidate: &str,
+        scratch: &mut DlScratch,
+    ) -> Option<TyposquatMatch> {
         if !scratch.charge(1) {
             return None;
         }
@@ -277,76 +412,16 @@ impl TyposquatIndex {
         }
 
         let (cand_ns, cand_leaf) = split_namespace(self.ecosystem, &lower);
-
-        // Go module special handling: compare both org and repo segments cleanly.
         if self.ecosystem.registry_family() == RegistryFamily::Go {
-            return self.check_go_module(&lower, cand_ns.as_deref(), &cand_leaf, scratch);
+            return self.check_go_dl(&lower, cand_ns.as_deref(), &cand_leaf, scratch);
+        }
+        if self.ecosystem.registry_family() == RegistryFamily::Npm
+            && cand_ns.as_deref() == Some("@types")
+        {
+            return None;
         }
 
-        // npm scope confusion: `@evil/lodash` vs `lodash`, or `babel-core` vs `@babel/core`
-        if self.ecosystem.registry_family() == RegistryFamily::Npm {
-            if let Some(ref ns) = cand_ns {
-                // Allow well-known `@types/*` declarations.
-                if ns == "@types" {
-                    return None;
-                }
-                if let Some(indices) = self.by_leaf.get(&cand_leaf) {
-                    for &idx in indices {
-                        let t = &self.targets[idx];
-                        if t.scope_or_org.as_deref() != Some(ns.as_str()) && cand_leaf.len() >= 4 {
-                            // Different scope wrapping a popular unscoped or differently-scoped pkg
-                            if !t.from_sibling && t.scope_or_org.is_none() {
-                                return Some(TyposquatMatch {
-                                    target: t.raw.clone(),
-                                    from_repo_sibling: false,
-                                    kind: TyposquatKind::ScopeConfusion,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let cand_collapsed = collapse_delimiters(&cand_leaf);
-        let cand_skeleton = confusable_skeleton(&cand_collapsed);
         let cand_len = cand_leaf.chars().count();
-
-        // 1. Delimiter collapse exact match (`crossenv` -> `cross-env`, `rustdecimal` -> `rust_decimal`)
-        if cand_collapsed.len() >= 4 {
-            if let Some(&idx) = self.by_collapsed.get(&cand_collapsed) {
-                let t = &self.targets[idx];
-                if t.leaf_name != cand_leaf && !is_same_namespace(&cand_ns, &t.scope_or_org) {
-                    return Some(TyposquatMatch {
-                        target: t.raw.clone(),
-                        from_repo_sibling: t.from_sibling,
-                        kind: TyposquatKind::DelimiterConfusion,
-                    });
-                }
-            }
-        }
-
-        // 2. Visual homoglyph / confusable skeleton match (`l0dash` -> `lodash`, Cyrillic `а` -> `a`)
-        if cand_skeleton.len() >= 4 {
-            if let Some(&idx) = self.by_skeleton.get(&cand_skeleton) {
-                let t = &self.targets[idx];
-                if t.leaf_name != cand_leaf && !is_same_namespace(&cand_ns, &t.scope_or_org) {
-                    return Some(TyposquatMatch {
-                        target: t.raw.clone(),
-                        from_repo_sibling: t.from_sibling,
-                        kind: TyposquatKind::HomoglyphConfusable,
-                    });
-                }
-            }
-        }
-
-        // 3. Affix / combo-squat (`python-requests` -> `requests`, `flatmap-stream` -> `map-stream`)
-        if let Some(m) = self.check_affix_combo(&cand_leaf, &cand_ns) {
-            return Some(m);
-        }
-
-        // 4. Length-aware Damerau-Levenshtein (optimal string alignment) scan (`dist <= 1` for len 4..=6,
-        // `dist <= 2` + similarity >= 0.72 for len >= 7).
         if cand_len < 4 {
             return None;
         }
@@ -355,7 +430,7 @@ impl TyposquatIndex {
         let max_len = cand_len + max_dist;
 
         let cand_hist = char_hist(&cand_leaf);
-        let mut best: Option<(usize, usize)> = None; // (dist, target_idx)
+        let mut best: Option<(usize, usize)> = None;
         for target_len in min_len..=max_len {
             let Some(bucket) = self.by_len.get(&target_len) else {
                 continue;
@@ -407,8 +482,195 @@ impl TyposquatIndex {
                 target: t.raw.clone(),
                 from_repo_sibling: t.from_sibling,
                 kind: TyposquatKind::DamerauLevenshtein { distance },
+                witness: None,
             }
         })
+    }
+
+    fn check_non_ascii_or_invalid_name(&self, candidate: &str) -> Option<TyposquatMatch> {
+        let mut bad_codes: Vec<String> = Vec::new();
+        for ch in candidate.chars() {
+            if !ch.is_ascii() || ch.is_ascii_control() || ch.is_ascii_whitespace() {
+                let code = format!("U+{:04X}", ch as u32);
+                if !bad_codes.contains(&code) && bad_codes.len() < 6 {
+                    bad_codes.push(code);
+                }
+            }
+        }
+        if !bad_codes.is_empty() {
+            // Defense-in-depth: also identify the impersonated corpus package when the
+            // confusable skeleton (after stripping format/control/invisible chars) matches.
+            let stripped: String = candidate
+                .chars()
+                .filter(|c| !is_invisible_or_control(*c))
+                .collect();
+            let (_, stripped_leaf) = split_namespace(
+                self.ecosystem,
+                &canonical_for_match(self.ecosystem, &stripped),
+            );
+            let skel = confusable_skeleton(&collapse_delimiters(&stripped_leaf));
+            let (target, from_sibling) = if skel.len() >= 4 {
+                if let Some(&idx) = self.by_skeleton.get(&skel) {
+                    let t = &self.targets[idx];
+                    (t.raw.clone(), t.from_sibling)
+                } else {
+                    ("ASCII registry identifier".to_string(), false)
+                }
+            } else {
+                ("ASCII registry identifier".to_string(), false)
+            };
+            return Some(TyposquatMatch {
+                target,
+                from_repo_sibling: from_sibling,
+                kind: TyposquatKind::NonAsciiOrInvalidName,
+                witness: Some(format!(
+                    "non-ASCII/control codepoints: {}",
+                    bad_codes.join(", ")
+                )),
+            });
+        }
+
+        if let Some(reason) =
+            validate_ascii_registry_grammar(self.ecosystem.registry_family(), candidate)
+        {
+            return Some(TyposquatMatch {
+                target: "ASCII registry identifier".to_string(),
+                from_repo_sibling: false,
+                kind: TyposquatKind::NonAsciiOrInvalidName,
+                witness: Some(reason),
+            });
+        }
+
+        None
+    }
+
+    fn check_npm_scope_confusion(&self, cand_ns: &str, cand_leaf: &str) -> Option<TyposquatMatch> {
+        let cand_scope = cand_ns.trim_start_matches('@');
+        let cand_scope_len = cand_scope.chars().count();
+        let cand_scope_skel = confusable_skeleton(&collapse_delimiters(cand_scope));
+
+        // 1. Check targets sharing the exact leaf name (e.g. `@babe1/core` -> `@babel/core`,
+        //    `@evil/lodash` -> `lodash`). Scoped scope-similarity checks are length-pruned.
+        if let Some(indices) = self.by_leaf.get(cand_leaf) {
+            // Prefer scoped scope-typosquat matches before generic unscoped wrapping.
+            for &idx in indices {
+                let t = &self.targets[idx];
+                if let Some(ref t_ns) = t.scope_or_org {
+                    if t_ns == cand_ns {
+                        continue;
+                    }
+                    let t_scope = t_ns.trim_start_matches('@');
+                    let t_scope_len = t_scope.chars().count();
+                    let allowed = if cand_scope_len.min(t_scope_len) <= 6 {
+                        1
+                    } else {
+                        2
+                    };
+                    if cand_scope_len.abs_diff(t_scope_len) > allowed {
+                        continue;
+                    }
+                    let skel_match = !cand_scope_skel.is_empty()
+                        && cand_scope_skel == confusable_skeleton(&collapse_delimiters(t_scope));
+                    let dist = bounded_small_osa(cand_scope, t_scope, allowed);
+                    if skel_match || (dist > 0 && dist <= allowed) {
+                        return Some(TyposquatMatch {
+                            target: t.raw.clone(),
+                            from_repo_sibling: t.from_sibling,
+                            kind: TyposquatKind::ScopeConfusion,
+                            witness: Some(format!("scope '{cand_ns}' closely resembles '{t_ns}'")),
+                        });
+                    }
+                }
+            }
+            for &idx in indices {
+                let t = &self.targets[idx];
+                if !t.from_sibling && t.scope_or_org.is_none() && cand_leaf.len() >= 4 {
+                    return Some(TyposquatMatch {
+                        target: t.raw.clone(),
+                        from_repo_sibling: false,
+                        kind: TyposquatKind::ScopeConfusion,
+                        witness: Some(format!(
+                            "scoped package wraps unscoped corpus package '{}'",
+                            t.raw
+                        )),
+                    });
+                }
+            }
+        }
+
+        // 2. Length-pruned scan of `by_scope_len` for near-identical scope + identical collapsed leaf.
+        let max_scope_dist = if cand_scope_len <= 6 { 1 } else { 2 };
+        let min_sl = cand_scope_len.saturating_sub(max_scope_dist);
+        let max_sl = cand_scope_len + max_scope_dist;
+        let cand_leaf_collapsed = collapse_delimiters(cand_leaf);
+        for sl in min_sl..=max_sl {
+            let Some(bucket) = self.by_scope_len.get(&sl) else {
+                continue;
+            };
+            for &idx in bucket {
+                let t = &self.targets[idx];
+                let Some(ref t_ns) = t.scope_or_org else {
+                    continue;
+                };
+                if t_ns == cand_ns {
+                    continue;
+                }
+                if collapse_delimiters(&t.leaf_name) != cand_leaf_collapsed {
+                    continue;
+                }
+                let t_scope = t_ns.trim_start_matches('@');
+                let allowed = if cand_scope_len.min(sl) <= 6 { 1 } else { 2 };
+                if cand_scope_len.abs_diff(sl) > allowed {
+                    continue;
+                }
+                let dist = bounded_small_osa(cand_scope, t_scope, allowed);
+                if (dist > 0 && dist <= allowed)
+                    || (!cand_scope_skel.is_empty()
+                        && cand_scope_skel == confusable_skeleton(&collapse_delimiters(t_scope)))
+                {
+                    return Some(TyposquatMatch {
+                        target: t.raw.clone(),
+                        from_repo_sibling: t.from_sibling,
+                        kind: TyposquatKind::ScopeConfusion,
+                        witness: Some(format!("scope '{cand_ns}' closely resembles '{t_ns}'")),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Bidirectional npm scope confusion: flag an unscoped package `scope-pkg` when `@scope/pkg`
+    /// is a protected corpus package (exact unscoped names already in corpus short-circuited
+    /// before this step).
+    fn check_unscoped_impersonating_scoped(&self, lower: &str) -> Option<TyposquatMatch> {
+        for (pos, ch) in lower.char_indices() {
+            if ch != '-' || pos == 0 || pos + 1 >= lower.len() {
+                continue;
+            }
+            let scope = &lower[..pos];
+            let pkg = &lower[pos + 1..];
+            let scoped = format!("@{scope}/{pkg}");
+            if self.exact.contains(&scoped) {
+                if let Some(indices) = self.by_leaf.get(pkg) {
+                    for &idx in indices {
+                        let t = &self.targets[idx];
+                        if t.lower == scoped {
+                            return Some(TyposquatMatch {
+                                target: t.raw.clone(),
+                                from_repo_sibling: t.from_sibling,
+                                kind: TyposquatKind::ScopeConfusion,
+                                witness: Some(format!(
+                                    "unscoped name resembles scoped package '{}'",
+                                    t.raw
+                                )),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn check_affix_combo(
@@ -436,6 +698,7 @@ impl TyposquatIndex {
                                     target: t.raw.clone(),
                                     from_repo_sibling: t.from_sibling,
                                     kind: TyposquatKind::AffixComboSquat,
+                                    witness: None,
                                 });
                             }
                         }
@@ -454,6 +717,7 @@ impl TyposquatIndex {
                                     target: t.raw.clone(),
                                     from_repo_sibling: t.from_sibling,
                                     kind: TyposquatKind::AffixComboSquat,
+                                    witness: None,
                                 });
                             }
                         }
@@ -464,14 +728,55 @@ impl TyposquatIndex {
         None
     }
 
-    fn check_go_module(
+    fn check_go_fast(
+        &self,
+        cand_lower: &str,
+        cand_ns: Option<&str>,
+        cand_leaf: &str,
+    ) -> Option<TyposquatMatch> {
+        let (cand_host, cand_org) = split_go_host_org(cand_ns.unwrap_or(""));
+        if cand_org.is_empty() {
+            return None;
+        }
+        let indices = self.by_leaf.get(cand_leaf)?;
+        let cand_org_skel = confusable_skeleton(&collapse_delimiters(cand_org));
+        for &idx in indices {
+            let t = &self.targets[idx];
+            if t.lower == cand_lower {
+                return None;
+            }
+            let (t_host, t_org) = split_go_host_org(t.scope_or_org.as_deref().unwrap_or(""));
+            if cand_host != t_host || t_org.is_empty() || cand_org == t_org {
+                continue;
+            }
+            let org_combo = cand_org.strip_prefix(t_org).is_some_and(|rest| {
+                matches!(
+                    rest,
+                    "-go" | "-golang" | "-dev" | "-io" | "-org" | "-hq" | "go"
+                )
+            }) || cand_org
+                .strip_suffix(t_org)
+                .is_some_and(|rest| matches!(rest, "go-" | "golang-" | "the-"));
+            let org_skel = cand_org_skel == confusable_skeleton(&collapse_delimiters(t_org));
+            if org_combo || org_skel {
+                return Some(TyposquatMatch {
+                    target: t.raw.clone(),
+                    from_repo_sibling: t.from_sibling,
+                    kind: TyposquatKind::GoNamespaceSquat,
+                    witness: None,
+                });
+            }
+        }
+        None
+    }
+
+    fn check_go_dl(
         &self,
         cand_lower: &str,
         cand_ns: Option<&str>,
         cand_leaf: &str,
         scratch: &mut DlScratch,
     ) -> Option<TyposquatMatch> {
-        // Split Go module path as `host/org` + `repo` (stripping trailing `/v2`, `/v3`, etc.).
         let (cand_host, cand_org) = split_go_host_org(cand_ns.unwrap_or(""));
 
         for t in &self.targets {
@@ -485,7 +790,6 @@ impl TyposquatIndex {
             if cand_host != t_host || cand_org.is_empty() || t_org.is_empty() {
                 continue;
             }
-            // Same org -> legitimate sibling module in the same organization (e.g. golang.org/x/sync vs golang.org/x/crypto).
             if cand_org == t_org {
                 if cand_leaf != t.leaf_name && cand_leaf.len() >= 4 && t.leaf_name.len() >= 4 {
                     let dist = damerau_levenshtein(cand_leaf, &t.leaf_name, 1, scratch);
@@ -494,36 +798,26 @@ impl TyposquatIndex {
                             target: t.raw.clone(),
                             from_repo_sibling: t.from_sibling,
                             kind: TyposquatKind::DamerauLevenshtein { distance: 1 },
+                            witness: None,
                         });
                     }
                 }
                 continue;
             }
 
-            // Different org with same repo name: check if org is a typosquat/combo-squat/homoglyph!
             if cand_leaf == t.leaf_name {
-                let org_combo = cand_org.strip_prefix(t_org).is_some_and(|rest| {
-                    matches!(
-                        rest,
-                        "-go" | "-golang" | "-dev" | "-io" | "-org" | "-hq" | "go"
-                    )
-                }) || cand_org
-                    .strip_suffix(t_org)
-                    .is_some_and(|rest| matches!(rest, "go-" | "golang-" | "the-"));
-                let org_skel = confusable_skeleton(&collapse_delimiters(cand_org))
-                    == confusable_skeleton(&collapse_delimiters(t_org));
                 let org_allowed = if cand_org.len().min(t_org.len()) <= 6 {
                     1
                 } else {
                     2
                 };
                 let org_dl = damerau_levenshtein(cand_org, t_org, org_allowed, scratch);
-
-                if org_combo || org_skel || (org_dl > 0 && org_dl <= org_allowed) {
+                if org_dl > 0 && org_dl <= org_allowed {
                     return Some(TyposquatMatch {
                         target: t.raw.clone(),
                         from_repo_sibling: t.from_sibling,
                         kind: TyposquatKind::GoNamespaceSquat,
+                        witness: None,
                     });
                 }
             }
@@ -557,8 +851,6 @@ pub fn damerau_levenshtein(a: &str, b: &str, max_dist: usize, scratch: &mut DlSc
         return n;
     }
 
-    // Only three rows are live at once (i-2 for transpositions, i-1, and i), so memory is
-    // O(m) instead of a full (n+1) x (m+1) matrix. Row `i` lives at offset `(i % 3) * cols`.
     let cols = m + 1;
     let needed = 3 * cols;
     if scratch.rows.len() < needed {
@@ -573,7 +865,7 @@ pub fn damerau_levenshtein(a: &str, b: &str, max_dist: usize, scratch: &mut DlSc
     for i in 1..=n {
         let cur = row(i);
         let prev = row(i - 1);
-        let prev2 = row(i + 1); // == row(i - 2) for i >= 2
+        let prev2 = row(i + 1);
         scratch.rows[cur] = i;
         let mut row_min = usize::MAX;
         for j in 1..=m {
@@ -598,13 +890,154 @@ pub fn damerau_levenshtein(a: &str, b: &str, max_dist: usize, scratch: &mut DlSc
                 row_min = val;
             }
         }
-        // Note: transposition can lower the next row by at most 1 compared to current row_min.
         if row_min > max_dist + 1 {
             return max_dist + 1;
         }
     }
 
     scratch.rows[row(n) + m]
+}
+
+/// Bounded optimal-string-alignment distance for short scope strings (capped at 64 chars) without
+/// allocating into `DlScratch`.
+fn bounded_small_osa(a: &str, b: &str, max_dist: usize) -> usize {
+    let ac: Vec<char> = a.chars().take(65).collect();
+    let bc: Vec<char> = b.chars().take(65).collect();
+    let n = ac.len();
+    let m = bc.len();
+    if n > 64 || m > 64 || n.abs_diff(m) > max_dist {
+        return max_dist + 1;
+    }
+    let mut prev2 = vec![0usize; m + 1];
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur = vec![0usize; m + 1];
+    for i in 1..=n {
+        cur[0] = i;
+        let mut row_min = i;
+        for j in 1..=m {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                v = v.min(prev2[j - 2] + 1);
+            }
+            cur[j] = v;
+            row_min = row_min.min(v);
+        }
+        if row_min > max_dist + 1 {
+            return max_dist + 1;
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[m]
+}
+
+fn is_invisible_or_control(ch: char) -> bool {
+    ch.is_control()
+        || ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{E0000}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+fn validate_ascii_registry_grammar(family: RegistryFamily, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return Some("empty package name".to_string());
+    }
+    match family {
+        RegistryFamily::Cargo => {
+            if !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Some(
+                    "Cargo crate name contains characters outside [A-Za-z0-9_-]".to_string(),
+                );
+            }
+        }
+        RegistryFamily::Pypi => {
+            let bytes = name.as_bytes();
+            let ends_ok = bytes.first().is_some_and(|b| b.is_ascii_alphanumeric())
+                && bytes.last().is_some_and(|b| b.is_ascii_alphanumeric());
+            if !ends_ok
+                || !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Some("PyPI package name violates PEP 508 ASCII grammar".to_string());
+            }
+        }
+        RegistryFamily::Npm => {
+            let is_seg = |seg: &str| {
+                !seg.is_empty()
+                    && seg != "."
+                    && seg != ".."
+                    && seg.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-')
+                    })
+            };
+            if let Some(rest) = name.strip_prefix('@') {
+                let Some((scope, pkg)) = rest.split_once('/') else {
+                    return Some("scoped npm name missing '/<pkg>'".to_string());
+                };
+                if !is_seg(scope) || !is_seg(pkg) {
+                    return Some("scoped npm name violates npm URL-safe ASCII grammar".to_string());
+                }
+            } else if !is_seg(name) {
+                return Some("npm package name violates URL-safe ASCII grammar".to_string());
+            }
+        }
+        RegistryFamily::Go => {
+            if name.starts_with('/')
+                || name.ends_with('/')
+                || name.contains("//")
+                || name.split('/').any(|seg| seg == "." || seg == "..")
+                || !name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b'~' | b'-' | b'/' | b'+')
+                })
+            {
+                return Some("Go module path violates ASCII module path grammar".to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sorted_delimiter_tokens(leaf: &str) -> Option<String> {
+    let mut tokens: Vec<&str> = leaf
+        .split(['-', '_', '.'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let alnum_len: usize = tokens
+        .iter()
+        .map(|t| t.chars().filter(|c| c.is_ascii_alphanumeric()).count())
+        .sum();
+    if alnum_len < 6 {
+        return None;
+    }
+    tokens.sort_unstable();
+    Some(tokens.join("\0"))
 }
 
 fn canonical_for_match(eco: Ecosystem, name: &str) -> String {
@@ -627,7 +1060,6 @@ fn split_namespace(eco: Ecosystem, lower: &str) -> (Option<String>, String) {
             (None, lower.to_string())
         }
         RegistryFamily::Go => {
-            // Strip Go major-version suffix (`/v2`, `/v3`, ...).
             let parts: Vec<&str> = lower.split('/').collect();
             let effective = if parts.len() >= 4
                 && parts.last().is_some_and(|p| {
@@ -672,24 +1104,37 @@ fn collapse_delimiters(s: &str) -> String {
         .collect()
 }
 
-/// Map common visual homoglyphs (ASCII digits/pairs + Cyrillic/Greek lookalikes) to a skeleton.
+/// Map visual homoglyphs (ASCII digits/pairs + fullwidth ASCII + Cyrillic/Greek/Latin-Extended/
+/// Armenian lookalikes) to a skeleton for defence-in-depth impersonation targeting.
 fn confusable_skeleton(s: &str) -> String {
     let mut mapped = String::with_capacity(s.len());
     for ch in s.chars() {
-        let m = match ch {
-            '0' | 'О' | 'о' | 'Ο' | 'ο' => 'o',
-            '1' | 'l' | 'I' | 'i' | '|' | 'І' | 'і' | 'Ι' | 'ι' => 'l',
+        let folded = if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
+            char::from((ch as u32 - 0xFEE0) as u8)
+        } else {
+            ch
+        };
+        let m = match folded {
+            '0' | 'О' | 'о' | 'Ο' | 'ο' | 'օ' => 'o',
+            '1' | 'l' | 'I' | 'i' | '|' | 'І' | 'і' | 'Ι' | 'ι' | 'ı' | 'ℓ' => 'l',
             '3' => 'e',
-            '5' => 's',
-            'А' | 'а' | 'Α' | 'α' => 'a',
+            '5' | 'ſ' | 'ѕ' => 's',
+            'А' | 'а' | 'Α' | 'α' | 'ɑ' | 'ա' => 'a',
             'В' | 'в' | 'Β' => 'b',
             'С' | 'с' | 'Ϲ' | 'ϲ' => 'c',
+            'ԁ' => 'd',
             'Е' | 'е' | 'Ε' | 'ε' => 'e',
-            'Н' | 'н' | 'Η' => 'h',
+            'ɡ' | 'ց' => 'g',
+            'Н' | 'н' | 'Η' | 'һ' => 'h',
+            'ј' => 'j',
             'К' | 'к' | 'Κ' | 'κ' => 'k',
             'М' | 'м' | 'Μ' => 'm',
+            'ո' => 'n',
             'Р' | 'р' | 'Ρ' | 'ρ' => 'p',
+            'ԛ' => 'q',
             'Т' | 'т' | 'Τ' => 't',
+            'ѵ' => 'v',
+            'ԝ' => 'w',
             'Х' | 'х' | 'Χ' | 'χ' => 'x',
             'У' | 'у' | 'Υ' | 'υ' => 'y',
             other => other.to_ascii_lowercase(),
@@ -803,8 +1248,11 @@ mod tests {
             "map-stream"
         );
         assert_eq!(npm.check("l0dash", &mut sc).unwrap().target, "lodash");
-        // Cyrillic 'а' (U+0430) in "reаct"
-        assert_eq!(npm.check("re\u{0430}ct", &mut sc).unwrap().target, "react");
+        // Cyrillic 'а' (U+0430) in "reаct" is caught with U+0430 witness targeting "react".
+        let cyr = npm.check("re\u{0430}ct", &mut sc).unwrap();
+        assert_eq!(cyr.target, "react");
+        assert_eq!(cyr.kind, TyposquatKind::NonAsciiOrInvalidName);
+        assert!(cyr.witness.as_deref().unwrap().contains("U+0430"));
         assert!(npm.check("@types/node", &mut sc).is_none());
 
         let pypi = TyposquatIndex::build(Ecosystem::Uv, &[], &[]);
@@ -833,9 +1281,69 @@ mod tests {
     }
 
     #[test]
+    fn detects_token_permutation_non_ascii_witnesses_and_scope_confusion_even_with_zero_dl_budget()
+    {
+        let npm = TyposquatIndex::build(Ecosystem::Pnpm, &[], &[]);
+        let mut zero_sc = DlScratch::with_budget(0);
+
+        let perm = npm
+            .check("env-cross", &mut zero_sc)
+            .expect("env-cross must match cross-env outside DL budget");
+        assert_eq!(perm.kind, TyposquatKind::TokenPermutation);
+        assert_eq!(perm.target, "cross-env");
+
+        let bidi = npm
+            .check("acme\u{202E}utils", &mut zero_sc)
+            .expect("bidi spoof must be rejected categorically");
+        assert_eq!(bidi.kind, TyposquatKind::NonAsciiOrInvalidName);
+        assert!(bidi.witness.as_deref().unwrap().contains("U+202E"));
+
+        let zw = npm
+            .check("a\u{200B}b\u{200B}c\u{200B}d", &mut zero_sc)
+            .expect("zero-width spoof must be rejected categorically");
+        assert_eq!(zw.kind, TyposquatKind::NonAsciiOrInvalidName);
+        assert!(zw.witness.as_deref().unwrap().contains("U+200B"));
+
+        let scope = npm
+            .check("@babe1/core", &mut zero_sc)
+            .expect("@babe1/core must match @babel/core");
+        assert_eq!(scope.kind, TyposquatKind::ScopeConfusion);
+        assert_eq!(scope.target, "@babel/core");
+    }
+
+    #[test]
+    fn no_benign_false_positives_on_corpus_and_digit_names() {
+        let mut sc = DlScratch::default();
+        let npm = TyposquatIndex::build(Ecosystem::Pnpm, &[], &[]);
+        for name in [
+            "base64", "utf8", "urllib3", "sqlite3", "http2", "lz4", "sha256", "log4js",
+        ] {
+            assert!(
+                npm.check(name, &mut sc).is_none(),
+                "false positive on benign npm name '{name}'"
+            );
+        }
+        // Every exact corpus name across all ecosystems must remain clean.
+        for eco in [
+            Ecosystem::Pnpm,
+            Ecosystem::Npm,
+            Ecosystem::Uv,
+            Ecosystem::Poetry,
+            Ecosystem::Cargo,
+            Ecosystem::GoSum,
+        ] {
+            let idx = TyposquatIndex::build(eco, &[], &[]);
+            for &pkg in builtin_corpus(eco) {
+                assert!(
+                    idx.check(pkg, &mut sc).is_none(),
+                    "corpus entry '{pkg}' false-positived in {eco:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn protected_corpus_lists_targets_not_known_squats() {
-        // A name in the protected corpus is treated as legitimate and never screened, so the
-        // corpus must hold the impersonated crate (`fast_log`), not the reported squat.
         let mut sc = DlScratch::default();
         let cargo = TyposquatIndex::build(Ecosystem::Cargo, &[], &[]);
         let hit = cargo
@@ -864,14 +1372,11 @@ mod tests {
         }
         let elapsed = start.elapsed();
         assert_eq!(hits, 0);
-        // Generous debug-mode cap; release mode is < 5 ms (measured with the benchmark harness).
         assert!(elapsed.as_millis() < 500, "1000-name scan took {elapsed:?}");
     }
 
     #[test]
-    fn work_budget_counts_comparisons_and_stops_screening() {
-        // Realistic screening of 1000 new names (short and long, all ecosystems) uses a small
-        // fraction of the per-audit budget.
+    fn work_budget_counts_comparisons_and_stops_dl_while_fast_checks_continue() {
         for eco in [
             Ecosystem::Pnpm,
             Ecosystem::Uv,
@@ -895,11 +1400,12 @@ mod tests {
             assert!(used < budget / 2, "{eco:?} used {used}");
         }
 
-        // A tiny budget stops screening: the squat is no longer reported.
+        // A tiny budget stops DL screening, while O(len) fast checks continue unconditionally.
         let index = TyposquatIndex::build(Ecosystem::Uv, &[], &[]);
         let mut sc = DlScratch::with_budget(3);
         assert!(index.check("reqeusts", &mut sc).is_none());
         assert!(sc.budget_exhausted());
-        assert!(index.check("python-requests", &mut sc).is_none());
+        assert!(index.check_dl_with_budget("reqeusts", &mut sc).is_none());
+        assert!(index.check_fast_o_len("python-requests", true).is_some());
     }
 }
