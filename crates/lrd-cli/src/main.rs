@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use lrd_core::audit_lockfile_diff_with_provider;
 use lrd_core::model::{AuditReport, Ecosystem, Severity, Verdict};
 use lrd_core::parsers::detect_ecosystem;
-use lrd_core::policy::PolicyConfig;
+use lrd_core::policy::{PolicyCheckReport, PolicyConfig};
 use lrd_core::replay::{run_selected, ReplaySummary};
 use lrd_core::report::{
     html::render_html,
@@ -58,7 +58,7 @@ struct CommonAuditArgs {
     /// Optional extra newline-delimited protected package names for typosquat checks.
     #[arg(long)]
     corpus: Option<PathBuf>,
-    /// Optional path to `lockfile-risk-diff.toml` policy/allowlist configuration.
+    /// Optional path to `lockfile-risk-diff.toml` or `.json` policy/allowlist configuration.
     #[arg(long)]
     policy: Option<PathBuf>,
     /// Optional air-gapped evidence bundle directory (`metadata.json` + `archives/`).
@@ -137,6 +137,27 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Validate and audit a TOML or JSON policy file (waiver expiry, horizons, Critical overrides).
+    PolicyCheck {
+        /// Path to the policy file (`.toml` or `.json`).
+        #[arg(long)]
+        policy: PathBuf,
+        /// Evaluation reference timestamp (RFC 3339 UTC, e.g. 2026-12-30T12:00:00Z).
+        #[arg(long)]
+        as_of: Option<String>,
+        /// Fail (exit code 1) on warnings, expiring waivers, or Critical rule overrides as well as errors.
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = PolicyCheckFormat::Terminal)]
+        format: PolicyCheckFormat,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PolicyCheckFormat {
+    Terminal,
+    Json,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -286,7 +307,7 @@ fn build_options(
     let policy = match common.policy {
         Some(ref p) => {
             let raw = read_input_file(p, MAX_CONFIG_INPUT, "a policy file")?;
-            Some(PolicyConfig::parse_toml(&raw).map_err(|e| e.to_string())?)
+            Some(PolicyConfig::parse_auto(p, &raw).map_err(|e| e.to_string())?)
         }
         None => None,
     };
@@ -432,6 +453,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             case_id,
         } => run_replay(format, output, case_id),
         Commands::Bench { iterations, json } => run_bench_cmd(iterations, json),
+        Commands::PolicyCheck {
+            policy,
+            as_of,
+            strict,
+            format,
+        } => run_policy_check(&policy, as_of.as_deref(), strict, format),
         Commands::Diff {
             old,
             new,
@@ -633,4 +660,77 @@ fn run_bench_cmd(iterations: usize, json: bool) -> Result<ExitCode, String> {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn render_policy_check_terminal(path: &Path, report: &PolicyCheckReport, strict: bool) -> String {
+    let mut out = String::new();
+    let ok = if strict {
+        report.strict_passed
+    } else {
+        report.passed
+    };
+    let status = if ok { "PASS" } else { "FAIL" };
+    out.push_str(&format!(
+        "lockfile-risk-diff policy-check | {} | Status: {status} | Evaluated at: {}\n",
+        sanitize_terminal_text(&path.display().to_string()),
+        report.evaluated_at
+    ));
+    out.push_str(&format!(
+        "Rules: {} denylist, {} allowlist, {} overrides ({} critical overrides)\n",
+        report.denylist_count,
+        report.allowlist_count,
+        report.rule_override_count,
+        report.critical_overrides.len()
+    ));
+    if !report.errors.is_empty() {
+        out.push_str("\nErrors:\n");
+        for e in &report.errors {
+            out.push_str(&format!("  - {}\n", sanitize_terminal_text(e)));
+        }
+    }
+    if !report.warnings.is_empty() {
+        out.push_str("\nWarnings:\n");
+        for w in &report.warnings {
+            out.push_str(&format!("  - {}\n", sanitize_terminal_text(w)));
+        }
+    }
+    if !report.critical_overrides.is_empty() {
+        out.push_str("\nCritical overrides:\n");
+        for c in &report.critical_overrides {
+            out.push_str(&format!("  - {}\n", sanitize_terminal_text(c)));
+        }
+    }
+    out
+}
+
+fn run_policy_check(
+    policy_path: &Path,
+    as_of: Option<&str>,
+    strict: bool,
+    format: PolicyCheckFormat,
+) -> Result<ExitCode, String> {
+    let eval_ts = match as_of {
+        Some(raw) => parse_rfc3339_utc(raw).map_err(|e| e.to_string())?,
+        None => now_unix_secs(),
+    };
+    let raw = read_input_file(policy_path, MAX_CONFIG_INPUT, "a policy file")?;
+    let cfg = PolicyConfig::parse_auto(policy_path, &raw).map_err(|e| e.to_string())?;
+    let report = cfg.check_policy(eval_ts);
+    let rendered = match format {
+        PolicyCheckFormat::Terminal => render_policy_check_terminal(policy_path, &report, strict),
+        PolicyCheckFormat::Json => {
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        }
+    };
+    println!("{rendered}");
+    let ok = if strict {
+        report.strict_passed
+    } else {
+        report.passed
+    };
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }

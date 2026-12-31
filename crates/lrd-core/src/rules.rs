@@ -393,6 +393,7 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
             lockfile_path: lf.clone(),
             suppressed: false,
             suppression_reason: None,
+            non_suppressible: false,
         });
     }
 
@@ -2067,6 +2068,7 @@ pub fn make_finding(
         lockfile_path: lockfile_path.clone(),
         suppressed: false,
         suppression_reason: None,
+        non_suppressible: false,
     }
 }
 

@@ -156,7 +156,10 @@ fn sarif_report_is_valid_2_1_0_with_relative_uri_and_one_based_lines() {
     let v: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
     assert_eq!(v["version"], "2.1.0");
     let run = &v["runs"][0];
-    assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 12);
+    let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 14);
+    assert!(rules.iter().any(|r| r["id"] == "LRD-013"));
+    assert!(rules.iter().any(|r| r["id"] == "LRD-014"));
     let results = run["results"].as_array().unwrap();
     assert!(!results.is_empty());
     for r in results {

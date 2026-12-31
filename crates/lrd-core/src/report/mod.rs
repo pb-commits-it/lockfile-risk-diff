@@ -138,6 +138,7 @@ pub(crate) mod test_support {
             lockfile_path: None,
             suppressed: false,
             suppression_reason: None,
+            non_suppressible: false,
         }
     }
 

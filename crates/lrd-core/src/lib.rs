@@ -133,8 +133,13 @@ pub fn audit_lockfile_diff_with_provider(
     ));
 
     if let Some(pol) = policy {
-        pol.apply_allowlists(
+        let lf = Some(effective_opts.lockfile_path.clone());
+        findings.extend(pol.evaluate_denylist(&graph_diff, &lf));
+        pol.apply_rule_overrides(&mut findings, &mut warnings);
+        pol.apply_allowlists_strict(
             &mut findings,
+            &lf,
+            ecosystem,
             effective_opts.evaluated_at_unix,
             &mut warnings,
         );

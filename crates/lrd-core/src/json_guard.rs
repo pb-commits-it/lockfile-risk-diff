@@ -9,7 +9,6 @@ pub const MAX_JSON_DEPTH: usize = 64;
 
 /// Validate that `content` is syntactically valid RFC 8259 JSON within `max_depth`
 /// nesting levels and contains no duplicate object keys at any nesting level.
-#[allow(dead_code)]
 pub fn validate_no_duplicate_keys(content: &str, max_depth: usize) -> Result<(), String> {
     let mut scanner = JsonScanner::new(content, max_depth, false, None);
     scanner.scan()?;

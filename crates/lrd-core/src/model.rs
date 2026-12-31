@@ -575,10 +575,14 @@ pub enum RuleId {
     Lrd011,
     #[serde(rename = "LRD-012")]
     Lrd012,
+    #[serde(rename = "LRD-013")]
+    Lrd013,
+    #[serde(rename = "LRD-014")]
+    Lrd014,
 }
 
 impl RuleId {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Lrd001,
         Self::Lrd002,
         Self::Lrd003,
@@ -591,6 +595,8 @@ impl RuleId {
         Self::Lrd010,
         Self::Lrd011,
         Self::Lrd012,
+        Self::Lrd013,
+        Self::Lrd014,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -607,6 +613,8 @@ impl RuleId {
             Self::Lrd010 => "LRD-010",
             Self::Lrd011 => "LRD-011",
             Self::Lrd012 => "LRD-012",
+            Self::Lrd013 => "LRD-013",
+            Self::Lrd014 => "LRD-014",
         }
     }
 
@@ -624,13 +632,17 @@ impl RuleId {
             Self::Lrd010 => "Suspicious Transitive Fan-Out Burst",
             Self::Lrd011 => "Go Pseudo-Version or Unpinned Git Reference",
             Self::Lrd012 => "Lockfile Structural or Sdist-Only Downgrade Anomaly",
+            Self::Lrd013 => "Policy Denylist Violation",
+            Self::Lrd014 => "Policy Governance / Incomplete Analysis",
         }
     }
 
     pub const fn default_severity(self) -> Severity {
         match self {
-            Self::Lrd001 | Self::Lrd002 | Self::Lrd004 => Severity::Critical,
-            Self::Lrd003 | Self::Lrd006 | Self::Lrd007 | Self::Lrd008 => Severity::High,
+            Self::Lrd001 | Self::Lrd002 | Self::Lrd004 | Self::Lrd013 => Severity::Critical,
+            Self::Lrd003 | Self::Lrd006 | Self::Lrd007 | Self::Lrd008 | Self::Lrd014 => {
+                Severity::High
+            }
             Self::Lrd005 | Self::Lrd009 | Self::Lrd010 | Self::Lrd011 | Self::Lrd012 => {
                 Severity::Medium
             }
@@ -640,10 +652,10 @@ impl RuleId {
     pub const fn default_weight(self) -> u8 {
         match self {
             Self::Lrd004 => 50,
-            Self::Lrd001 => 45,
+            Self::Lrd001 | Self::Lrd013 => 45,
             Self::Lrd002 => 40,
             Self::Lrd008 => 35,
-            Self::Lrd003 | Self::Lrd006 => 30,
+            Self::Lrd003 | Self::Lrd006 | Self::Lrd014 => 30,
             Self::Lrd007 => 25,
             Self::Lrd005 | Self::Lrd012 => 20,
             Self::Lrd009 | Self::Lrd011 => 15,
@@ -665,6 +677,8 @@ impl RuleId {
             Self::Lrd010 => "A patch or minor update pulled in an unusually large burst of new transitive dependencies.",
             Self::Lrd011 => "A dependency pins an untagged Go pseudo-version or an unpinned git branch/tag.",
             Self::Lrd012 => "A remote package lacks a cryptographic checksum or downgraded from binary wheels to sdist-only execution.",
+            Self::Lrd013 => "A locked package matched a mandatory policy denylist rule.",
+            Self::Lrd014 => "A policy waiver governance constraint failed or a bounded security screening pass reached its budget cap.",
         }
     }
 }
@@ -692,6 +706,8 @@ impl FromStr for RuleId {
             "LRD-010" => Ok(Self::Lrd010),
             "LRD-011" => Ok(Self::Lrd011),
             "LRD-012" => Ok(Self::Lrd012),
+            "LRD-013" => Ok(Self::Lrd013),
+            "LRD-014" => Ok(Self::Lrd014),
             other => Err(format!("unknown rule id '{other}'")),
         }
     }
@@ -730,6 +746,8 @@ pub struct Finding {
     pub lockfile_path: Option<String>,
     pub suppressed: bool,
     pub suppression_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_suppressible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
