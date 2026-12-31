@@ -63,6 +63,7 @@ impl AuditOptions {
 pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<Finding> {
     let mut findings = Vec::new();
     let lf = Some(opts.lockfile_path.clone());
+    let mut emitted_conflicts: HashSet<(&str, &str, &str)> = HashSet::new();
 
     // 1. In-place mutations (same name & version)
     for m in &diff.mutated_in_place {
@@ -101,6 +102,7 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                 &m.intro_path,
                 &lf,
                 opts,
+                true,
                 &mut findings,
                 &mut emitted_dep_confusion,
             );
@@ -117,14 +119,16 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                 && !m.new_node.source.is_official_or_workspace()
                 && !is_trusted_registry_node(&m.new_node, &opts.trusted_registries)
             {
-                // A switch to a local path/directory is Medium; a new revision of the same git
-                // repository is High; an insecure http:// switch is floored at High and NEVER
-                // downgraded below its HTTPS-equivalent severity (so untrusted http:// tarballs
-                // and tarball name/version mismatches remain Critical); other redirects to
-                // non-official remote sources stay Critical.
+                // A switch to a local path/directory is Medium; a new revision (or HTTPS->HTTP
+                // downgrade) of the same git repository is High; an insecure http:// switch is
+                // floored at High and NEVER downgraded below its in-place HTTPS-equivalent
+                // severity (so switching from an official registry to git+http://, http:// custom
+                // registry, untrusted http:// tarball, or mismatched tarball remains Critical);
+                // other redirects to non-official remote sources stay Critical.
                 let same_git_repo = matches!(
                     (&m.old_node.source, &m.new_node.source),
-                    (PackageSource::Git { url: a, .. }, PackageSource::Git { url: b, .. }) if a == b
+                    (PackageSource::Git { url: a, .. }, PackageSource::Git { url: b, .. })
+                        if same_git_repo_ignoring_http_scheme(a, b)
                 );
                 let insecure_http =
                     source_url(&m.new_node.source).is_some_and(is_insecure_http_url);
@@ -150,7 +154,15 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                 if severity == Severity::Critical {
                     emitted_critical_lrd002 = true;
                 }
-                let summary = if same_git_repo {
+                let summary = if insecure_http && was_https && severity == Severity::High {
+                    format!(
+                        "HTTPS-to-HTTP transport downgrade in place for {}@{}: {} -> {}",
+                        m.new_node.key.name,
+                        m.new_node.key.version,
+                        m.old_node.source.describe(),
+                        m.new_node.source.describe()
+                    )
+                } else if same_git_repo {
                     format!(
                         "Git revision changed in place for {}@{}: {} -> {}",
                         m.new_node.key.name,
@@ -160,7 +172,7 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                     )
                 } else if insecure_http && was_https {
                     format!(
-                        "HTTPS-to-HTTP transport downgrade in place for {}@{}: {} -> {}",
+                        "Source origin overridden in place (plaintext HTTP) for {}@{}: {} -> {}",
                         m.new_node.key.name,
                         m.new_node.key.version,
                         m.old_node.source.describe(),
@@ -222,7 +234,14 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
         }
 
         check_node_external_artifacts(&m.new_node, &m.intro_path, &lf, &mut findings);
-        check_node_conflicting_hashes(&m.new_node, &m.intro_path, &lf, &mut findings);
+        check_node_conflicting_hashes(
+            &m.new_node,
+            Some(&m.old_node.flags.conflicting_hashes),
+            &m.intro_path,
+            &lf,
+            &mut emitted_conflicts,
+            &mut findings,
+        );
         if m.checksums_removed.is_empty() {
             // Same rule (and exemptions: git, tarball, path and workspace sources) as for
             // added packages, so e.g. a path -> registry switch without hashes is flagged.
@@ -282,7 +301,14 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
         check_node_source_override(node, &a.intro_path, &lf, opts, &mut findings);
         check_dependency_confusion_collision(node, diff, &a.intro_path, &lf, &mut findings);
         check_node_external_artifacts(node, &a.intro_path, &lf, &mut findings);
-        check_node_conflicting_hashes(node, &a.intro_path, &lf, &mut findings);
+        check_node_conflicting_hashes(
+            node,
+            None,
+            &a.intro_path,
+            &lf,
+            &mut emitted_conflicts,
+            &mut findings,
+        );
         check_node_unpinned_or_pseudo(node, &a.intro_path, &lf, &mut findings);
         check_missing_checksum(node, &a.intro_path, &lf, opts, &mut findings);
 
@@ -376,6 +402,7 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                         &u.intro_path,
                         &lf,
                         opts,
+                        false,
                         &mut findings,
                         &mut emitted_dep_confusion,
                     )
@@ -390,7 +417,14 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                 check_dependency_confusion_collision(nn, diff, &u.intro_path, &lf, &mut findings);
             }
             check_node_external_artifacts(nn, &u.intro_path, &lf, &mut findings);
-            check_node_conflicting_hashes(nn, &u.intro_path, &lf, &mut findings);
+            check_node_conflicting_hashes(
+                nn,
+                None,
+                &u.intro_path,
+                &lf,
+                &mut emitted_conflicts,
+                &mut findings,
+            );
             check_node_unpinned_or_pseudo(nn, &u.intro_path, &lf, &mut findings);
             check_missing_checksum(nn, &u.intro_path, &lf, opts, &mut findings);
 
@@ -543,34 +577,50 @@ pub fn evaluate_typosquat_rules_with_budget(
     let new_names: Vec<&crate::model::AddedPackage> =
         diff.added.iter().filter(|a| a.is_new_name).collect();
     let mut unscreened_dl = 0usize;
+    let mut screened_cache: HashMap<(&str, bool), Option<crate::typosquat::TyposquatMatch>> =
+        HashMap::new();
+    let mut emitted_lrd008: HashSet<(&str, &str)> = HashSet::new();
     for added in &new_names {
         let is_registry_sourced = !matches!(
             added.node.source,
             PackageSource::Workspace | PackageSource::Path { .. }
         );
-        // Linear O(len) checks (categorical non-ASCII/grammar, scope, delimiter, skeleton,
-        // token permutation, affix) execute with bounded scope splits; DL screening runs under
-        // `scratch`'s work budget.
-        let hit = if let Some(fast) = index.check_fast_o_len_with_budget(
-            &added.node.key.name,
-            is_registry_sourced,
-            &mut scratch,
-        ) {
-            Some(fast)
-        } else if !scratch.budget_exhausted() {
-            let dl = index.check_dl_with_budget(&added.node.key.name, &mut scratch);
-            if scratch.budget_exhausted() {
+        let cache_key = (added.node.key.name.as_str(), is_registry_sourced);
+        let hit = if let Some(cached) = screened_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            // Linear O(len) checks (categorical non-ASCII/grammar, scope, delimiter, skeleton,
+            // token permutation, affix) execute with bounded scope splits; DL screening runs under
+            // `scratch`'s work budget.
+            let computed = if let Some(fast) = index.check_fast_o_len_with_budget(
+                &added.node.key.name,
+                is_registry_sourced,
+                &mut scratch,
+            ) {
+                Some(fast)
+            } else if !scratch.budget_exhausted() {
+                let dl = index.check_dl_with_budget(&added.node.key.name, &mut scratch);
+                if scratch.budget_exhausted() {
+                    unscreened_dl += 1;
+                    None
+                } else {
+                    dl
+                }
+            } else {
                 unscreened_dl += 1;
                 None
-            } else {
-                dl
-            }
-        } else {
-            unscreened_dl += 1;
-            None
+            };
+            screened_cache.insert(cache_key, computed.clone());
+            computed
         };
 
         if let Some(hit) = hit {
+            if !emitted_lrd008.insert((
+                added.node.key.name.as_str(),
+                added.node.key.version.as_str(),
+            )) {
+                continue;
+            }
             let origin_label = if hit.from_repo_sibling {
                 "existing repository dependency"
             } else {
@@ -2091,44 +2141,153 @@ fn any_registry_host(url: &str) -> Option<String> {
     crate::model::extract_url_host(bare)
 }
 
-fn is_host_in_trusted(host: &str, trusted: &[String]) -> bool {
-    trusted.iter().any(|t| {
-        let t = t.trim();
-        let want = if t.contains("://") {
-            https_registry_host(t)
+fn same_git_repo_ignoring_http_scheme(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    fn strip(u: &str) -> Option<&str> {
+        if u.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            Some(&u[8..])
+        } else if u
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            Some(&u[7..])
         } else {
-            Some(t.trim_end_matches('/').to_ascii_lowercase())
+            None
+        }
+    }
+    match (strip(a), strip(b)) {
+        (Some(ra), Some(rb)) => ra == rb,
+        _ => false,
+    }
+}
+
+/// Parse a `trusted_registries` entry into `(lowercase_host, optional_non_root_path_prefix)`.
+/// Entries using `http://` or invalid/ambiguous authorities return `None`.
+fn parse_trusted_registry_entry(entry: &str) -> Option<(String, Option<String>)> {
+    let t = entry.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.contains("://") {
+        let bare = t
+            .strip_prefix("sparse+")
+            .or_else(|| t.strip_prefix("registry+"))
+            .unwrap_or(t);
+        let host = https_registry_host(bare)?;
+        let (_, rest) = bare.split_once("://")?;
+        let path_part = rest
+            .find('/')
+            .map(|i| &rest[i..])
+            .unwrap_or("")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        let trimmed_path = path_part.trim_end_matches('/');
+        let prefix = if trimmed_path.is_empty() {
+            None
+        } else {
+            Some(trimmed_path.to_string())
         };
-        want.is_some_and(|w| !w.is_empty() && w == host)
+        Some((host, prefix))
+    } else {
+        let (raw_host, raw_path) = match t.split_once('/') {
+            Some((h, p)) => (h, p),
+            None => (t, ""),
+        };
+        let host = raw_host.trim().to_ascii_lowercase();
+        if host.is_empty()
+            || host.contains('@')
+            || host.contains('\\')
+            || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let trimmed_path = raw_path.trim_matches('/');
+        let prefix = if trimmed_path.is_empty() {
+            None
+        } else {
+            Some(format!("/{trimmed_path}"))
+        };
+        Some((host, prefix))
+    }
+}
+
+fn url_path_of(url: &str) -> &str {
+    let trimmed = url.trim();
+    let bare = trimmed
+        .strip_prefix("sparse+")
+        .or_else(|| trimmed.strip_prefix("registry+"))
+        .unwrap_or(trimmed);
+    let Some((_, rest)) = bare.split_once("://") else {
+        return "";
+    };
+    rest.find('/')
+        .map(|i| &rest[i..])
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+}
+
+fn is_url_in_trusted(url: &str, trusted: &[String], require_https: bool, is_tarball: bool) -> bool {
+    let host = if require_https {
+        https_registry_host(url)
+    } else {
+        any_registry_host(url)
+    };
+    let Some(host) = host else {
+        return false;
+    };
+    let cand_path = url_path_of(url);
+    let cand_path_trimmed = cand_path.trim_end_matches('/');
+    trusted.iter().any(|t| {
+        let Some((want_host, want_prefix)) = parse_trusted_registry_entry(t) else {
+            return false;
+        };
+        if want_host != host {
+            return false;
+        }
+        match want_prefix {
+            None => true,
+            Some(ref prefix) => {
+                if is_tarball {
+                    cand_path.starts_with(prefix.as_str())
+                        && cand_path.as_bytes().get(prefix.len()) == Some(&b'/')
+                } else {
+                    cand_path_trimmed == prefix.as_str()
+                        || (cand_path.starts_with(prefix.as_str())
+                            && cand_path.as_bytes().get(prefix.len()) == Some(&b'/'))
+                }
+            }
+        }
     })
 }
 
-/// Whether a `CustomRegistry` source points at a host listed in policy `trusted_registries`
-/// over HTTPS (entries may be bare hosts or full HTTPS registry URLs). Plaintext `http://`
-/// sources are NEVER treated as trusted.
+/// Whether a `CustomRegistry` source points at a host (and configured path prefix, when any)
+/// listed in policy `trusted_registries` over HTTPS. Plaintext `http://` sources are NEVER
+/// treated as trusted.
 pub fn is_trusted_registry_source(source: &PackageSource, trusted: &[String]) -> bool {
     let PackageSource::CustomRegistry { url } = source else {
         return false;
     };
-    let Some(host) = https_registry_host(url) else {
-        return false;
-    };
-    is_host_in_trusted(&host, trusted)
+    is_url_in_trusted(url, trusted, true, false)
 }
 
-/// Whether `node` comes from an HTTPS host in `trusted_registries`, including npm/pnpm corporate
-/// registry mirrors whose tarball URLs strictly match canonical `/<pkg>/-/<leaf>-<version>.tgz`
-/// layout (with optional prefix segments and zero tarball-name/version mismatch).
+/// Whether `node` comes from an HTTPS host (and configured path prefix, when any) in
+/// `trusted_registries`, including npm/pnpm corporate registry mirrors whose tarball URLs strictly
+/// match canonical `/<pkg>/-/<leaf>-<version>.tgz` layout with zero tarball-name/version mismatch.
 fn is_trusted_registry_node(node: &PackageNode, trusted: &[String]) -> bool {
     match &node.source {
-        PackageSource::CustomRegistry { url } => {
-            https_registry_host(url).is_some_and(|h| is_host_in_trusted(&h, trusted))
-        }
+        PackageSource::CustomRegistry { url } => is_url_in_trusted(url, trusted, true, false),
         PackageSource::TarballUrl { url }
             if node.key.ecosystem.registry_family() == RegistryFamily::Npm =>
         {
             node.flags.tarball_name_mismatch.is_none()
-                && https_registry_host(url).is_some_and(|h| is_host_in_trusted(&h, trusted))
+                && is_url_in_trusted(url, trusted, true, true)
                 && matches_npm_registry_tarball_layout(&node.key.name, &node.key.version, url, true)
                     .is_ok()
         }
@@ -2138,11 +2297,9 @@ fn is_trusted_registry_node(node: &PackageNode, trusted: &[String]) -> bool {
 
 fn is_trusted_old_source(source: &PackageSource, eco: Ecosystem, trusted: &[String]) -> bool {
     match source {
-        PackageSource::CustomRegistry { url } => {
-            https_registry_host(url).is_some_and(|h| is_host_in_trusted(&h, trusted))
-        }
+        PackageSource::CustomRegistry { url } => is_url_in_trusted(url, trusted, true, false),
         PackageSource::TarballUrl { url } if eco.registry_family() == RegistryFamily::Npm => {
-            https_registry_host(url).is_some_and(|h| is_host_in_trusted(&h, trusted))
+            is_url_in_trusted(url, trusted, true, true)
         }
         _ => false,
     }
@@ -2169,7 +2326,7 @@ fn https_equivalent_source_severity(
                     if OFFICIAL_NPM_HOSTS.contains(&host.as_str()) {
                         return None;
                     }
-                    if is_host_in_trusted(&host, &opts.trusted_registries)
+                    if is_url_in_trusted(url, &opts.trusted_registries, false, true)
                         && matches_npm_registry_tarball_layout(
                             &node.key.name,
                             &node.key.version,
@@ -2186,9 +2343,7 @@ fn https_equivalent_source_severity(
         }
         PackageSource::CustomRegistry { url } => {
             if is_official_host_url(url)
-                || any_registry_host(url)
-                    .as_deref()
-                    .is_some_and(|h| is_host_in_trusted(h, &opts.trusted_registries))
+                || is_url_in_trusted(url, &opts.trusted_registries, false, false)
             {
                 None
             } else {
@@ -2251,6 +2406,7 @@ fn check_registry_host_switch(
     intro_path: &[String],
     lf: &Option<String>,
     opts: &AuditOptions,
+    is_in_place: bool,
     findings: &mut Vec<Finding>,
     emitted_dep_confusion: &mut bool,
 ) -> bool {
@@ -2287,10 +2443,13 @@ fn check_registry_host_switch(
             ));
             new_node.flags.tarball_name_mismatch.is_none()
         }
-        // 2. HTTPS -> HTTP downgrade: severity is max(High, https-equivalent severity of new_node),
-        //    so downgrading onto an untrusted http:// tarball or mismatched tarball stays Critical.
+        // 2. HTTPS -> HTTP downgrade on version updates: severity is
+        //    max(High, https-equivalent severity of new_node). For in-place mutations, defer to
+        //    the in-place handler so switching a locked version away from an official registry to
+        //    git+http:// or an untrusted http:// custom registry keeps Critical (45) severity.
         (old_s, new_s)
-            if source_url(old_s).is_some_and(is_https_url)
+            if !is_in_place
+                && source_url(old_s).is_some_and(is_https_url)
                 && source_url(new_s).is_some_and(is_insecure_http_url) =>
         {
             let new_url = source_url(new_s).unwrap_or("");
@@ -2591,23 +2750,51 @@ fn check_node_external_artifacts(
     }
 }
 
-fn check_node_conflicting_hashes(
-    node: &PackageNode,
+fn check_node_conflicting_hashes<'a>(
+    node: &'a PackageNode,
+    old_conflicts: Option<&[crate::model::HashConflict]>,
     intro_path: &[String],
     lf: &Option<String>,
+    emitted: &mut HashSet<(&'a str, &'a str, &'a str)>,
     findings: &mut Vec<Finding>,
 ) {
-    for (ak, hashes) in &node.flags.conflicting_hashes {
+    for conflict in &node.flags.conflicting_hashes {
+        // Do not re-report an unchanged conflict that was already present in base.
+        if old_conflicts.is_some_and(|prev| prev.iter().any(|p| p == conflict)) {
+            continue;
+        }
+        if !emitted.insert((
+            node.key.name.as_str(),
+            node.key.version.as_str(),
+            conflict.artifact_key.as_ref(),
+        )) {
+            continue;
+        }
+        let samples: Vec<&str> = conflict
+            .sample_hashes
+            .iter()
+            .map(std::sync::Arc::as_ref)
+            .collect();
+        let ev = if conflict.total_distinct > samples.len() {
+            format!(
+                "observed {} distinct hashes (showing {}): {}, ...",
+                conflict.total_distinct,
+                samples.len(),
+                samples.join(", ")
+            )
+        } else {
+            format!("observed hashes: {}", samples.join(", "))
+        };
         findings.push(make_finding(
             RuleId::Lrd001,
             Severity::Critical,
             45,
             node,
             format!(
-                "Conflicting duplicate checksums in lockfile for {}@{} ({ak})",
-                node.key.name, node.key.version
+                "Conflicting duplicate checksums in lockfile for {}@{} ({})",
+                node.key.name, node.key.version, conflict.artifact_key
             ),
-            vec![format!("observed hashes: {}", hashes.join(", "))],
+            vec![ev],
             intro_path,
             lf,
         ));

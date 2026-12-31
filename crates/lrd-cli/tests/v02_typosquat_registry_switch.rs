@@ -900,3 +900,270 @@ fn cli_trusted_registries_supports_https_npm_mirrors_and_rejects_mismatches_or_h
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_keeps_in_place_http_git_and_custom_registry_switches_critical_while_bumps_stay_high() {
+    let dir = temp_dir("in-place-http-critical");
+
+    let cargo_doc = |ver: &str, source: &str| {
+        format!(
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\nversion = \"{ver}\"\nsource = \"{source}\"\nchecksum = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+        )
+    };
+    let cargo_official_base = cargo_doc(
+        "1.0.210",
+        "registry+https://github.com/rust-lang/crates.io-index",
+    );
+
+    let npm_doc = |ver: &str, resolved: &str| {
+        format!(
+            r#"{{
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{"name": "app", "dependencies": {{"lodash": "{ver}"}}}},
+    "node_modules/lodash": {{
+      "version": "{ver}",
+      "resolved": "{resolved}",
+      "integrity": "sha512-aaa"
+    }}
+  }}
+}}"#
+        )
+    };
+    let npm_official_base = npm_doc(
+        "4.17.21",
+        "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+    );
+
+    let in_place_critical = [
+        (
+            "cargo-git-http",
+            "Cargo.lock",
+            cargo_official_base.clone(),
+            cargo_doc("1.0.210", "git+http://evil.example/serde"),
+        ),
+        (
+            "cargo-registry-http",
+            "Cargo.lock",
+            cargo_official_base.clone(),
+            cargo_doc("1.0.210", "registry+http://evil.example/index/"),
+        ),
+        (
+            "cargo-sparse-http",
+            "Cargo.lock",
+            cargo_official_base.clone(),
+            cargo_doc("1.0.210", "sparse+http://evil.example/index/"),
+        ),
+        (
+            "npm-git-http",
+            "package-lock.json",
+            npm_official_base,
+            npm_doc(
+                "4.17.21",
+                "git+http://evil.example/lodash.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        ),
+    ];
+
+    for (label, filename, base_txt, head_txt) in in_place_critical {
+        let old = dir.join(format!("old-{label}-{filename}"));
+        let new = dir.join(format!("new-{label}-{filename}"));
+        fs::write(&old, base_txt).unwrap();
+        fs::write(&new, head_txt).unwrap();
+
+        let out = bin()
+            .args([
+                "diff",
+                old.to_str().unwrap(),
+                new.to_str().unwrap(),
+                "--as-of",
+                FIXED_AS_OF,
+                "--fail-on",
+                "critical",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run in-place http critical diff");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: expected exit 1 under --fail-on critical, got {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        assert!(
+            v["findings"].as_array().unwrap().iter().any(|f| {
+                f["rule_id"] == "LRD-002" && f["severity"] == "critical" && f["weight"] == 45
+            }),
+            "{label}: expected Critical (45) LRD-002, got {v}"
+        );
+    }
+
+    // Version bumps to git or custom registries stay High (35) for both http:// and https://.
+    for (label, head_src) in [
+        ("bump-git-http", "git+http://evil.example/serde"),
+        ("bump-git-https", "git+https://evil.example/serde"),
+        ("bump-sparse-http", "sparse+http://evil.example/index/"),
+        ("bump-sparse-https", "sparse+https://evil.example/index/"),
+    ] {
+        let old = dir.join(format!("old-{label}-Cargo.lock"));
+        let new = dir.join(format!("new-{label}-Cargo.lock"));
+        fs::write(&old, &cargo_official_base).unwrap();
+        fs::write(&new, cargo_doc("1.0.211", head_src)).unwrap();
+
+        let crit = bin()
+            .args([
+                "diff",
+                old.to_str().unwrap(),
+                new.to_str().unwrap(),
+                "--as-of",
+                FIXED_AS_OF,
+                "--fail-on",
+                "critical",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run version-bump critical check");
+        assert_eq!(
+            crit.status.code(),
+            Some(0),
+            "{label}: version bump should stay High (not Critical): {}",
+            String::from_utf8_lossy(&crit.stdout)
+        );
+        let v: Value = serde_json::from_slice(&crit.stdout).expect("valid json");
+        assert!(
+            v["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rule_id"] == "LRD-002" && f["severity"] == "high"),
+            "{label}: expected High LRD-002 on version bump, got {v}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_trusted_registries_pins_configured_non_root_url_path_prefix() {
+    let dir = temp_dir("trusted-prefix");
+    let pol = dir.join("policy.toml");
+    fs::write(
+        &pol,
+        "trusted_registries = [\"https://npm.internal.example/artifactory/api/npm/npm-virtual/\"]\n",
+    )
+    .unwrap();
+
+    let npm_old = dir.join("old-package-lock.json");
+    fs::write(
+        &npm_old,
+        r#"{"lockfileVersion": 3, "packages": {"": {"name": "app"}}}"#,
+    )
+    .unwrap();
+
+    // Matching path prefix passes cleanly with zero LRD-002.
+    let npm_ok = dir.join("ok-package-lock.json");
+    fs::write(
+        &npm_ok,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"corp-lib": "1.0.0", "@corp/ui": "2.0.0"}},
+    "node_modules/corp-lib": {
+      "version": "1.0.0",
+      "resolved": "https://npm.internal.example/artifactory/api/npm/npm-virtual/corp-lib/-/corp-lib-1.0.0.tgz",
+      "integrity": "sha512-aaa"
+    },
+    "node_modules/@corp/ui": {
+      "version": "2.0.0",
+      "resolved": "https://npm.internal.example/artifactory/api/npm/npm-virtual/@corp/ui/-/ui-2.0.0.tgz",
+      "integrity": "sha512-bbb"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let ok = bin()
+        .args([
+            "diff",
+            npm_old.to_str().unwrap(),
+            npm_ok.to_str().unwrap(),
+            "--policy",
+            pol.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run prefix-matched diff");
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "matching path prefix must pass: {}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+
+    // Sibling prefix (`npm-virtual-evil`) and unrelated path (`user-uploads`) must stay Critical LRD-002.
+    for (label, url) in [
+        (
+            "sibling-prefix",
+            "https://npm.internal.example/artifactory/api/npm/npm-virtual-evil/corp-lib/-/corp-lib-1.0.0.tgz",
+        ),
+        (
+            "other-path",
+            "https://npm.internal.example/user-uploads/corp-lib/-/corp-lib-1.0.0.tgz",
+        ),
+    ] {
+        let npm_bad = dir.join(format!("bad-{label}-package-lock.json"));
+        fs::write(
+            &npm_bad,
+            format!(
+                r#"{{
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{"name": "app", "dependencies": {{"corp-lib": "1.0.0"}}}},
+    "node_modules/corp-lib": {{
+      "version": "1.0.0",
+      "resolved": "{url}",
+      "integrity": "sha512-aaa"
+    }}
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+        let bad = bin()
+            .args([
+                "diff",
+                npm_old.to_str().unwrap(),
+                npm_bad.to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--as-of",
+                FIXED_AS_OF,
+                "--fail-on",
+                "critical",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run prefix-mismatch diff");
+        assert_eq!(
+            bad.status.code(),
+            Some(1),
+            "{label}: mismatched mirror path prefix must fail --fail-on critical: {}",
+            String::from_utf8_lossy(&bad.stdout)
+        );
+        let v: Value = serde_json::from_slice(&bad.stdout).expect("valid json");
+        assert!(v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "LRD-002" && f["severity"] == "critical"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

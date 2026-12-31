@@ -1,7 +1,7 @@
 use crate::error::LrdError;
 use crate::model::{
     extract_https_url_host, normalize_pep503, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
-    Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
+    Ecosystem, HashConflict, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
 use crate::parsers::{
@@ -22,6 +22,10 @@ type PoetryEdgeSig = (Option<Arc<NodeKey>>, Arc<str>, DepKind, Option<Arc<str>>)
 pub const MAX_POETRY_PACKAGES: usize = 100_000;
 /// Maximum multi-version candidate fan-out per single dependency specification in `poetry.lock`.
 pub const MAX_POETRY_CANDIDATES_PER_DEP: usize = 64;
+/// Maximum multi-version candidates linearly scanned for a non-exact constraint on one dependency.
+pub const MAX_POETRY_CANDIDATE_SCANS_PER_DEP: usize = 256;
+/// Aggregate candidate-scan budget across all range constraints in one `poetry.lock`.
+pub const MAX_POETRY_TOTAL_CANDIDATE_SCANS: usize = 250_000;
 
 /// Individually reported unresolved required dependencies per lockfile.
 const MAX_UNMATCHED_WARNINGS: usize = 20;
@@ -243,18 +247,18 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             };
             if let Some(prev) = checksums.get(&artifact_key) {
                 if prev.value != value {
-                    if let Some((_, list)) = flags
+                    if let Some(conflict) = flags
                         .conflicting_hashes
                         .iter_mut()
-                        .find(|(k, _)| k == &artifact_key)
+                        .find(|c| c.artifact_key.as_ref() == artifact_key)
                     {
-                        if !list.contains(&value) {
-                            list.push(value);
-                        }
+                        conflict.add_distinct_sample(&value);
                     } else {
-                        flags
-                            .conflicting_hashes
-                            .push((artifact_key.clone(), vec![prev.value.clone(), value]));
+                        flags.conflicting_hashes.push(HashConflict::from_pair(
+                            artifact_key.as_str(),
+                            &prev.value,
+                            &value,
+                        ));
                     }
                 }
                 continue;
@@ -405,10 +409,19 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             for (ak, ck) in checksums {
                 if let Some(prev) = existing.checksums.get(&ak) {
                     if prev.value != ck.value {
-                        existing
+                        if let Some(conflict) = existing
                             .flags
                             .conflicting_hashes
-                            .push((ak, vec![prev.value.clone(), ck.value]));
+                            .iter_mut()
+                            .find(|c| c.artifact_key.as_ref() == ak)
+                        {
+                            conflict.add_distinct_sample(&ck.value);
+                        } else {
+                            existing
+                                .flags
+                                .conflicting_hashes
+                                .push(HashConflict::from_pair(ak, &prev.value, &ck.value));
+                        }
                     }
                 } else {
                     existing.checksums.insert(ak, ck);
@@ -431,16 +444,18 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         }
     }
 
-    // Resolve dependency edges across multi-version candidates with strict fan-out & total-edge caps.
+    // Resolve dependency edges across multi-version candidates with strict fan-out, candidate-scan,
+    // and total-edge caps.
     let mut unmatched_required = 0usize;
     let mut total_edges = 0usize;
+    let mut total_candidate_scans = 0usize;
     for (owner_key, deps) in raw_deps {
         let mut edges = Vec::new();
         let mut seen: HashSet<PoetryEdgeSig> = HashSet::new();
         for dep in deps {
             let dep_name_arc = interner.intern(&dep.name);
             let marker_arc = interner.intern_opt(dep.marker.as_deref());
-            let resolved = resolve_poetry_dep(&name_index, &dep)?;
+            let resolved = resolve_poetry_dep(&name_index, &dep, &mut total_candidate_scans)?;
             if resolved.is_empty() {
                 if matches!(dep.kind, DepKind::Normal | DepKind::Dev | DepKind::Build) {
                     unmatched_required += 1;
@@ -598,6 +613,7 @@ fn parse_extra_requirement_name(req: &str) -> Option<&str> {
 fn resolve_poetry_dep(
     name_index: &SelectorIndex,
     dep: &PoetryDep,
+    total_scans: &mut usize,
 ) -> Result<Vec<Arc<NodeKey>>, LrdError> {
     let Some(candidates) = name_index.candidates(&dep.name) else {
         return Ok(Vec::new());
@@ -607,9 +623,40 @@ fn resolve_poetry_dep(
     }
     if let Some(ref spec) = dep.version_spec {
         let trimmed = spec.trim();
-        if let Some(exact) = name_index.first_match(&dep.name, Some(trimmed), None) {
-            return Ok(vec![Arc::clone(exact)]);
+        // O(1) exact-version fast path for bare versions (`0.0.1`), `==0.0.1`, and `===0.0.1`.
+        if !trimmed.contains(',') {
+            let exact_ver = trimmed
+                .strip_prefix("===")
+                .or_else(|| trimmed.strip_prefix("=="))
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            if !exact_ver.is_empty() && !exact_ver.ends_with(".*") {
+                if let Some(exact) = name_index.first_match(&dep.name, Some(exact_ver), None) {
+                    return Ok(vec![Arc::clone(exact)]);
+                }
+            }
         }
+        if candidates.len() > MAX_POETRY_CANDIDATE_SCANS_PER_DEP {
+            return Err(LrdError::Parse {
+                ecosystem: Ecosystem::Poetry,
+                message: format!(
+                    "dependency '{}' ({trimmed}) would scan {} locked versions, exceeding per-dependency scan limit of {MAX_POETRY_CANDIDATE_SCANS_PER_DEP}",
+                    dep.name,
+                    candidates.len()
+                ),
+            });
+        }
+        let next_scans = total_scans.saturating_add(candidates.len());
+        if next_scans > MAX_POETRY_TOTAL_CANDIDATE_SCANS {
+            return Err(LrdError::Parse {
+                ecosystem: Ecosystem::Poetry,
+                message: format!(
+                    "poetry.lock version-constraint candidate scans exceed maximum budget of {MAX_POETRY_TOTAL_CANDIDATE_SCANS}"
+                ),
+            });
+        }
+        *total_scans = next_scans;
+
         let mut matched: Vec<Arc<NodeKey>> = Vec::new();
         for k in candidates {
             if poetry_version_matches(&k.version, trimmed).unwrap_or(false) {

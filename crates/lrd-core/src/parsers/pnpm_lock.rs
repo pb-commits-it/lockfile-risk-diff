@@ -1,7 +1,8 @@
 use crate::error::LrdError;
 use crate::model::{
-    extract_https_url_host, extract_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
-    Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
+    extract_https_url_host, extract_url_host, normalize_sri_string, sri_digests_compatible,
+    ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, HashConflict, LockfileFlags,
+    LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
 use crate::parsers::{
@@ -153,32 +154,34 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                         None => {
                             existing.checksums.insert(ak, ck);
                         }
-                        Some(prev) if prev.value != ck.value => {
+                        Some(prev) if !sri_digests_compatible(&prev.value, &ck.value) => {
                             // Peer-variant keys of the same (name, version, source) must share one
                             // tarball; differing integrity values are a swap signal (LRD-001).
-                            let prev_value = prev.value.clone();
+                            let prev_norm = normalize_sri_string(&prev.value);
+                            let new_norm = normalize_sri_string(&ck.value);
                             let conflicts = &mut existing.flags.conflicting_hashes;
-                            if let Some((_, values)) = conflicts.iter_mut().find(|(k, _)| *k == ak)
+                            if let Some(conflict) =
+                                conflicts.iter_mut().find(|c| c.artifact_key.as_ref() == ak)
                             {
                                 if recorded_conflicts.insert((
                                     (*key).clone(),
                                     ak.clone(),
-                                    ck.value.clone(),
+                                    new_norm.clone(),
                                 )) {
-                                    values.push(ck.value);
+                                    conflict.add_distinct_sample(&new_norm);
                                 }
                             } else {
                                 recorded_conflicts.insert((
                                     (*key).clone(),
                                     ak.clone(),
-                                    prev_value.clone(),
+                                    prev_norm.clone(),
                                 ));
                                 recorded_conflicts.insert((
                                     (*key).clone(),
                                     ak.clone(),
-                                    ck.value.clone(),
+                                    new_norm.clone(),
                                 ));
-                                conflicts.push((ak, vec![prev_value, ck.value]));
+                                conflicts.push(HashConflict::from_pair(ak, &prev_norm, &new_norm));
                             }
                         }
                         Some(_) => {}
@@ -547,9 +550,15 @@ fn classify_pnpm_resolution(
     let integrity = res_hash.and_then(|h| yaml_get_str(h, "integrity"));
 
     if let Some(integ) = integrity {
-        let kind = if integ.starts_with("sha512-") {
+        let kind = if integ
+            .split_ascii_whitespace()
+            .any(|t| t.starts_with("sha512-"))
+        {
             ChecksumKind::Sha512Sri
-        } else if integ.starts_with("sha256-") {
+        } else if integ
+            .split_ascii_whitespace()
+            .any(|t| t.starts_with("sha256-"))
+        {
             ChecksumKind::Sha256Sri
         } else {
             ChecksumKind::Opaque
@@ -1169,7 +1178,8 @@ packages:
         let g = parse(doc).unwrap();
         let foo = g.nodes.values().find(|n| n.key.name == "foo").unwrap();
         assert_eq!(foo.flags.conflicting_hashes.len(), 1);
-        assert_eq!(foo.flags.conflicting_hashes[0].1.len(), 2);
+        assert_eq!(foo.flags.conflicting_hashes[0].sample_hashes.len(), 2);
+        assert_eq!(foo.flags.conflicting_hashes[0].total_distinct, 2);
         let bar = g.nodes.values().find(|n| n.key.name == "bar").unwrap();
         assert!(bar.flags.conflicting_hashes.is_empty());
     }

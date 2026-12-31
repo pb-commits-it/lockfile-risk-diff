@@ -1,8 +1,9 @@
 use crate::error::LrdError;
 use crate::json_guard::{scan_and_collect_package_lines, MAX_JSON_DEPTH};
 use crate::model::{
-    extract_https_url_host, extract_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
-    Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
+    extract_https_url_host, extract_url_host, normalize_sri_string, parse_sri_tokens,
+    ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, HashConflict, LockfileFlags,
+    LockfileGraph, NodeKey, PackageNode, PackageSource, MAX_CONFLICT_SAMPLE_HASHES,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
 use crate::parsers::pnpm_lock::{check_tarball_name_mismatch, OFFICIAL_NPM_HOSTS};
@@ -212,7 +213,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     let mut path_to_key: HashMap<String, Arc<NodeKey>> = HashMap::with_capacity(packages.len());
     let mut link_targets: HashMap<String, String> = HashMap::new();
     let mut regular_entries: Vec<ParsedNpmEntry<'_>> = Vec::with_capacity(packages.len());
-    let mut hashes_by_name_ver: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let mut hashes_by_name_ver: HashMap<(String, String), SriConflictTracker> = HashMap::new();
 
     for (pkg_path, pkg) in &packages {
         let line = line_map.get(pkg_path).copied();
@@ -446,7 +447,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             hashes_by_name_ver
                 .entry((canonical_name.clone(), version.clone()))
                 .or_default()
-                .insert(ck.value.clone());
+                .record(&ck.value);
         }
 
         regular_entries.push(ParsedNpmEntry {
@@ -460,31 +461,60 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             is_bundled,
         });
     }
+    drop(line_map);
+
+    // Build ONE shared, bounded `HashConflict` per conflicting `(name, version)` and drop the
+    // full distinct-hash sets immediately so node materialization stays O(1) memory per node.
+    let mut conflicts_by_name_ver: HashMap<String, HashMap<String, HashConflict>> = HashMap::new();
+    for ((name, ver), tracker) in hashes_by_name_ver {
+        if let Some(conflict) = tracker.into_conflict("tarball") {
+            conflicts_by_name_ver
+                .entry(name)
+                .or_default()
+                .insert(ver, conflict);
+        }
+    }
+
+    // Sort entries so non-bundled, hashed, non-mismatched, shallower (top-level) installs always
+    // claim the plain `source_key` ahead of bundled, unhashed, or deeply nested copies.
+    regular_entries.sort_by(|a, b| {
+        a.is_bundled
+            .cmp(&b.is_bundled)
+            .then_with(|| a.checksums.is_empty().cmp(&b.checksums.is_empty()))
+            .then_with(|| {
+                a.flags
+                    .tarball_name_mismatch
+                    .is_some()
+                    .cmp(&b.flags.tarball_name_mismatch.is_some())
+            })
+            .then_with(|| {
+                a.pkg_path
+                    .matches("node_modules/")
+                    .count()
+                    .cmp(&b.pkg_path.matches("node_modules/").count())
+            })
+            .then_with(|| a.pkg_path.cmp(b.pkg_path))
+    });
 
     // Materialize regular entries: NEVER merge two install paths whose `resolved` URL,
-    // `integrity`, `tarball_name_mismatch`, or bundled-unhashed status differ.
+    // `integrity`, `tarball_name_mismatch`, or bundled-unhashed status differ, and never let a
+    // bundled or checksum-less copy steal the plain `source_key` from a hashed registry install.
     let mut base_key_arcs: HashMap<NodeKey, Arc<NodeKey>> = HashMap::new();
     for mut entry in regular_entries {
-        if let Some(all_hashes) =
-            hashes_by_name_ver.get(&(entry.canonical_name.clone(), entry.version.clone()))
+        if let Some(conflict) = conflicts_by_name_ver
+            .get(entry.canonical_name.as_str())
+            .and_then(|by_ver| by_ver.get(entry.version.as_str()))
         {
-            if all_hashes.len() > 1 {
-                entry
-                    .flags
-                    .conflicting_hashes
-                    .push(("tarball".to_string(), all_hashes.iter().cloned().collect()));
-            }
+            entry.flags.conflicting_hashes.push(conflict.clone());
         }
-
-        let unhashed_official = matches!(entry.source, PackageSource::OfficialRegistry { .. })
-            && entry.checksums.is_empty()
-            && !(entry.is_bundled && entry.flags.unhashed_artifacts.is_empty());
 
         let base_source_key = entry.source.canonical_key();
         let initial_source_key = if entry.flags.tarball_name_mismatch.is_some() {
             format!("{base_source_key}#mismatch@{}", entry.pkg_path)
-        } else if unhashed_official {
-            format!("official#unhashed@{}", entry.pkg_path)
+        } else if entry.is_bundled {
+            format!("{base_source_key}#bundle@{}", entry.pkg_path)
+        } else if entry.checksums.is_empty() {
+            format!("{base_source_key}#unhashed@{}", entry.pkg_path)
         } else {
             base_source_key.clone()
         };
@@ -517,18 +547,21 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 .clone();
             path_to_key.insert(entry.pkg_path.to_string(), arc);
         } else {
-            let final_key = if graph.nodes.contains_key(&candidate_key) {
+            let took_candidate = !graph.nodes.contains_key(&candidate_key);
+            let final_key = if took_candidate {
+                candidate_key
+            } else {
                 NodeKey::new(
                     Ecosystem::Npm,
                     &entry.canonical_name,
                     &entry.version,
                     format!("{base_source_key}#path:{}", entry.pkg_path),
                 )
-            } else {
-                candidate_key
             };
             let key_arc = Arc::new(final_key.clone());
-            base_key_arcs.insert(final_key.clone(), Arc::clone(&key_arc));
+            if took_candidate {
+                base_key_arcs.insert(final_key.clone(), Arc::clone(&key_arc));
+            }
             path_to_key.insert(entry.pkg_path.to_string(), key_arc);
             graph.nodes.insert(
                 final_key.clone(),
@@ -545,6 +578,8 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             );
         }
     }
+    drop(base_key_arcs);
+    drop(conflicts_by_name_ver);
 
     // Resolve dependency edges using bounded Node.js `node_modules` directory-climbing resolution.
     let roots_set: HashSet<NodeKey> = graph.roots.iter().cloned().collect();
@@ -685,6 +720,70 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     Ok(graph)
 }
 
+#[derive(Default)]
+struct SriConflictTracker {
+    by_alg: HashMap<String, String>,
+    common_algs: Option<HashSet<String>>,
+    has_conflict: bool,
+    distinct_seen: HashSet<String>,
+    samples: BTreeSet<String>,
+}
+
+impl SriConflictTracker {
+    fn record(&mut self, raw: &str) {
+        let norm = normalize_sri_string(raw);
+        if !self.distinct_seen.insert(norm.clone()) {
+            return;
+        }
+        if self.samples.len() < MAX_CONFLICT_SAMPLE_HASHES {
+            self.samples.insert(norm);
+        } else if self.samples.last().is_some_and(|last| norm < *last) {
+            self.samples.pop_last();
+            self.samples.insert(norm);
+        }
+
+        if self.has_conflict {
+            return;
+        }
+        let tokens = parse_sri_tokens(raw);
+        let mut entry_algs: HashSet<String> = HashSet::with_capacity(tokens.len());
+        for (alg, digest) in tokens {
+            entry_algs.insert(alg.clone());
+            match self.by_alg.get(&alg) {
+                Some(prev) if prev != digest => {
+                    self.has_conflict = true;
+                    return;
+                }
+                None => {
+                    self.by_alg.insert(alg, digest.to_string());
+                }
+                _ => {}
+            }
+        }
+        match &mut self.common_algs {
+            None => self.common_algs = Some(entry_algs),
+            Some(common) => {
+                common.retain(|a| entry_algs.contains(a));
+                if common.is_empty() {
+                    self.has_conflict = true;
+                }
+            }
+        }
+    }
+
+    fn into_conflict(self, artifact_key: &str) -> Option<HashConflict> {
+        if !self.has_conflict {
+            return None;
+        }
+        let samples: Arc<[Arc<str>]> = self.samples.into_iter().map(Arc::from).collect();
+        Some(HashConflict {
+            artifact_key: Arc::from(artifact_key),
+            sample_hashes: samples,
+            total_distinct: self.distinct_seen.len(),
+        })
+    }
+}
+
 struct ParsedNpmEntry<'a> {
     pkg_path: &'a str,
     line: Option<usize>,
@@ -724,9 +823,15 @@ fn classify_npm_package(
 ) -> (PackageSource, BTreeMap<String, ArtifactChecksum>) {
     let mut checksums = BTreeMap::new();
     if let Some(integ) = integrity.map(str::trim).filter(|s| !s.is_empty()) {
-        let kind = if integ.starts_with("sha512-") {
+        let kind = if integ
+            .split_ascii_whitespace()
+            .any(|t| t.starts_with("sha512-"))
+        {
             ChecksumKind::Sha512Sri
-        } else if integ.starts_with("sha256-") {
+        } else if integ
+            .split_ascii_whitespace()
+            .any(|t| t.starts_with("sha256-"))
+        {
             ChecksumKind::Sha256Sri
         } else {
             ChecksumKind::Opaque

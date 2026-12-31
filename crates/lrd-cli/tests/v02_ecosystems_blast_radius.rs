@@ -623,3 +623,270 @@ fn npm_nested_duplicate_package_with_attacker_tarball_and_missing_integrity_is_c
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn npm_in_bundle_copy_cannot_steal_plain_key_to_hide_integrity_swap() {
+    let dir = temp_dir("npm-inbundle-swap");
+    let old = dir.join("old-package-lock.json");
+
+    let base_json = r#"{
+  "name": "web-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "web-app",
+      "version": "1.0.0",
+      "dependencies": { "a": "1.0.0", "foo": "1.0.0" }
+    },
+    "node_modules/a": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+      "integrity": "sha512-parentA"
+    },
+    "node_modules/foo": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+      "integrity": "sha512-XXXX"
+    }
+  }
+}"#;
+    fs::write(&old, base_json).unwrap();
+
+    for (label, bundled_entry) in [
+        (
+            "without-resolved",
+            r#"{"version": "1.0.0", "inBundle": true}"#,
+        ),
+        (
+            "with-resolved",
+            r#"{"version": "1.0.0", "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz", "inBundle": true}"#,
+        ),
+    ] {
+        let new = dir.join(format!("new-{label}-package-lock.json"));
+        fs::write(
+            &new,
+            format!(
+                r#"{{
+  "name": "web-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{
+      "name": "web-app",
+      "version": "1.0.0",
+      "dependencies": {{ "a": "1.0.0", "foo": "1.0.0" }}
+    }},
+    "node_modules/a": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+      "integrity": "sha512-parentA",
+      "dependencies": {{ "foo": "1.0.0" }}
+    }},
+    "node_modules/a/node_modules/foo": {bundled_entry},
+    "node_modules/foo": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+      "integrity": "sha512-YYYY"
+    }}
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+
+        let out = bin()
+            .args([
+                "diff",
+                old.to_str().unwrap(),
+                new.to_str().unwrap(),
+                "--as-of",
+                FIXED_AS_OF,
+                "--fail-on",
+                "critical",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run inBundle swap diff");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: inBundle copy must not hide Critical LRD-001 swap: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        assert!(
+            v["findings"].as_array().unwrap().iter().any(|f| {
+                f["package_name"] == "foo"
+                    && f["rule_id"] == "LRD-001"
+                    && f["severity"] == "critical"
+            }),
+            "{label}: expected Critical LRD-001 on foo@1.0.0, got {v}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn npm_sri_normalization_avoids_false_conflict_and_ignores_unchanged_base_conflicts() {
+    let dir = temp_dir("npm-sri-norm");
+
+    // 1. Compatible multi-algorithm SRI (`sha512-AAAA` vs `sha512-AAAA sha1-BBBB`) across copies
+    //    and in-place updates must not raise a false LRD-001.
+    let sri_old = dir.join("sri-old-package-lock.json");
+    let sri_new = dir.join("sri-new-package-lock.json");
+    fs::write(
+        &sri_old,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"helper": "1.0.0"}},
+    "node_modules/helper": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/helper/-/helper-1.0.0.tgz",
+      "integrity": "sha512-AAAA"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        &sri_new,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"helper": "1.0.0", "wrap": "1.0.0"}},
+    "node_modules/helper": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/helper/-/helper-1.0.0.tgz",
+      "integrity": "sha512-AAAA sha1-BBBB"
+    },
+    "node_modules/wrap": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/wrap/-/wrap-1.0.0.tgz",
+      "integrity": "sha512-wrap",
+      "dependencies": {"helper": "1.0.0"}
+    },
+    "node_modules/wrap/node_modules/helper": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/helper/-/helper-1.0.0.tgz",
+      "integrity": "sha1-BBBB sha512-AAAA"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let sri_out = bin()
+        .args([
+            "diff",
+            sri_old.to_str().unwrap(),
+            sri_new.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run sri norm diff");
+    assert_eq!(
+        sri_out.status.code(),
+        Some(0),
+        "compatible multi-algorithm SRI must not fail: {}",
+        String::from_utf8_lossy(&sri_out.stdout)
+    );
+    let sv: Value = serde_json::from_slice(&sri_out.stdout).expect("valid json");
+    assert!(!sv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "LRD-001"));
+
+    // 2. Pre-existing unchanged base conflict on `legacy-dup` is not re-reported on an unrelated PR.
+    let pre_old = dir.join("pre-old-package-lock.json");
+    let pre_new = dir.join("pre-new-package-lock.json");
+    fs::write(
+        &pre_old,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"legacy-dup": "1.0.0", "holder": "1.0.0"}},
+    "node_modules/legacy-dup": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/legacy-dup/-/legacy-dup-1.0.0.tgz",
+      "integrity": "sha512-OLD1"
+    },
+    "node_modules/holder": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/holder/-/holder-1.0.0.tgz",
+      "integrity": "sha512-hold",
+      "dependencies": {"legacy-dup": "1.0.0"}
+    },
+    "node_modules/holder/node_modules/legacy-dup": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/legacy-dup/-/legacy-dup-1.0.0.tgz",
+      "integrity": "sha512-OLD2"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        &pre_new,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"legacy-dup": "1.0.0", "holder": "1.0.0", "unrelated": "1.0.0"}},
+    "node_modules/legacy-dup": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/legacy-dup/-/legacy-dup-1.0.0.tgz",
+      "integrity": "sha512-OLD1"
+    },
+    "node_modules/holder": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/holder/-/holder-1.0.0.tgz",
+      "integrity": "sha512-hold",
+      "dependencies": {"legacy-dup": "1.0.0"}
+    },
+    "node_modules/holder/node_modules/legacy-dup": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/legacy-dup/-/legacy-dup-1.0.0.tgz",
+      "integrity": "sha512-OLD2"
+    },
+    "node_modules/unrelated": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/unrelated/-/unrelated-1.0.0.tgz",
+      "integrity": "sha512-unrel"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let pre_out = bin()
+        .args([
+            "diff",
+            pre_old.to_str().unwrap(),
+            pre_new.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run unchanged pre-existing conflict diff");
+    assert_eq!(
+        pre_out.status.code(),
+        Some(0),
+        "unchanged pre-existing conflict must not fire on unrelated PR: {}",
+        String::from_utf8_lossy(&pre_out.stdout)
+    );
+    let pv: Value = serde_json::from_slice(&pre_out.stdout).expect("valid json");
+    assert!(!pv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["package_name"] == "legacy-dup" && f["rule_id"] == "LRD-001"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -415,28 +415,32 @@ fn map_spdx_checksums(checksums: &[ArtifactChecksum]) -> (Vec<Value>, Vec<String
                 }
             }
             ChecksumKind::Sha512Sri => {
-                if let Some(b64) = ck.value.strip_prefix("sha512-") {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        if bytes.len() == 64 {
-                            let hex_val = hex::encode(bytes);
-                            if seen.insert(("SHA512".to_string(), hex_val.clone())) {
-                                out.push(
-                                    json!({ "algorithm": "SHA512", "checksumValue": hex_val }),
-                                );
+                for tok in ck.value.split_ascii_whitespace() {
+                    if let Some(b64) = tok.strip_prefix("sha512-") {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if bytes.len() == 64 {
+                                let hex_val = hex::encode(bytes);
+                                if seen.insert(("SHA512".to_string(), hex_val.clone())) {
+                                    out.push(
+                                        json!({ "algorithm": "SHA512", "checksumValue": hex_val }),
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
             ChecksumKind::Sha256Sri => {
-                if let Some(b64) = ck.value.strip_prefix("sha256-") {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        if bytes.len() == 32 {
-                            let hex_val = hex::encode(bytes);
-                            if seen.insert(("SHA256".to_string(), hex_val.clone())) {
-                                out.push(
-                                    json!({ "algorithm": "SHA256", "checksumValue": hex_val }),
-                                );
+                for tok in ck.value.split_ascii_whitespace() {
+                    if let Some(b64) = tok.strip_prefix("sha256-") {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if bytes.len() == 32 {
+                                let hex_val = hex::encode(bytes);
+                                if seen.insert(("SHA256".to_string(), hex_val.clone())) {
+                                    out.push(
+                                        json!({ "algorithm": "SHA256", "checksumValue": hex_val }),
+                                    );
+                                }
                             }
                         }
                     }

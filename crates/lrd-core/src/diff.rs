@@ -1,8 +1,8 @@
 use crate::model::{
-    dependency_confusion_name_key, AddedPackage, BlastRadius, ChecksumMutation, DepEdge,
-    DiffSummary, GoReplace, GoReplaceChange, GoSelectionChange, GraphDiff, LockfileGraph,
-    MutatedPackage, NodeKey, PackageNode, PackageSource, RegistryFamily, RemovedPackage,
-    UpdatedPackage, VersionDirection,
+    dependency_confusion_name_key, sri_digests_compatible, AddedPackage, ArtifactChecksum,
+    BlastRadius, ChecksumKind, ChecksumMutation, DepEdge, DiffSummary, GoReplace, GoReplaceChange,
+    GoSelectionChange, GraphDiff, LockfileGraph, MutatedPackage, NodeKey, PackageNode,
+    PackageSource, RegistryFamily, RemovedPackage, UpdatedPackage, VersionDirection,
 };
 use crate::parsers::go_sum::is_local_replace_path;
 use crate::version::{compare_versions, is_patch_or_minor_bump};
@@ -145,7 +145,7 @@ pub fn diff_graphs_with_limits(
             let olds = old_by_ver.get(ver).map(Vec::as_slice).unwrap_or(&[]);
             let news = new_by_ver.get(ver).map(Vec::as_slice).unwrap_or(&[]);
             if !olds.is_empty() && !news.is_empty() {
-                // Compare matching (name, version) entries:
+                // Compare matching (name, version) entries in O(K) linear time:
                 // 1. Pair exact unchanged copies first (matching source_key, exact source, checksums,
                 //    and tarball-mismatch state) so adding a conflicting sibling never causes
                 //    spurious churn on an unchanged copy.
@@ -154,14 +154,36 @@ pub fn diff_graphs_with_limits(
                 let mut used_old = vec![false; olds.len()];
                 let mut used_new = vec![false; news.len()];
 
+                type ExactPairKey<'a> = (
+                    &'a str,
+                    &'a PackageSource,
+                    &'a BTreeMap<String, ArtifactChecksum>,
+                    Option<&'a str>,
+                );
+                let mut exact_old: HashMap<ExactPairKey<'_>, Vec<usize>> =
+                    HashMap::with_capacity(olds.len());
+                for (oi, on) in olds.iter().enumerate().rev() {
+                    exact_old
+                        .entry((
+                            on.key.source_key.as_str(),
+                            &on.source,
+                            &on.checksums,
+                            on.flags.tarball_name_mismatch.as_deref(),
+                        ))
+                        .or_default()
+                        .push(oi);
+                }
+
                 for (ni, nn) in news.iter().enumerate() {
-                    if let Some((oi, _)) = olds.iter().enumerate().find(|(oi, on)| {
-                        !used_old[*oi]
-                            && on.key.source_key == nn.key.source_key
-                            && on.source == nn.source
-                            && on.checksums == nn.checksums
-                            && on.flags.tarball_name_mismatch == nn.flags.tarball_name_mismatch
-                    }) {
+                    if let Some(oi) = exact_old
+                        .get_mut(&(
+                            nn.key.source_key.as_str(),
+                            &nn.source,
+                            &nn.checksums,
+                            nn.flags.tarball_name_mismatch.as_deref(),
+                        ))
+                        .and_then(Vec::pop)
+                    {
                         used_old[oi] = true;
                         used_new[ni] = true;
                         if let Some(m) = check_in_place_mutation(olds[oi], nn, &intro_paths) {
@@ -1151,11 +1173,19 @@ fn check_in_place_mutation(
     intro_paths: &PathIndex<'_>,
 ) -> Option<MutatedPackage> {
     // Compare per-artifact checksums: only an EXISTING artifact_key whose hash changed
-    // counts as a checksum mutation (adding a new platform wheel or /go.mod pair is benign).
+    // counts as a checksum mutation (adding a new platform wheel, /go.mod pair, or compatible
+    // secondary SRI algorithm such as `sha512-A` -> `sha512-A sha1-B` is benign).
     let mut checksum_changes = Vec::new();
     for (ak, old_ck) in &old_node.checksums {
         if let Some(new_ck) = new_node.checksums.get(ak) {
-            if old_ck.value != new_ck.value {
+            let changed = match (old_ck.kind, new_ck.kind) {
+                (
+                    ChecksumKind::Sha512Sri | ChecksumKind::Sha256Sri,
+                    ChecksumKind::Sha512Sri | ChecksumKind::Sha256Sri,
+                ) => !sri_digests_compatible(&old_ck.value, &new_ck.value),
+                _ => old_ck.value != new_ck.value,
+            };
+            if changed {
                 checksum_changes.push(ChecksumMutation {
                     artifact_key: ak.clone(),
                     old_value: old_ck.value.clone(),
@@ -1198,7 +1228,10 @@ fn check_in_place_mutation(
         old_node.flags.external_artifact_urls != new_node.flags.external_artifact_urls;
     let sdist_downgrade = old_node.flags.has_wheels && new_node.flags.sdist_only;
     let req_build_added = !old_node.flags.requires_build && new_node.flags.requires_build;
-    let conflicting = !new_node.flags.conflicting_hashes.is_empty();
+    // Only treat conflicting hashes as a mutation when the conflict is newly introduced or
+    // changed in head (avoid re-reporting pre-existing unchanged base conflicts on unrelated PRs).
+    let conflicting = !new_node.flags.conflicting_hashes.is_empty()
+        && new_node.flags.conflicting_hashes != old_node.flags.conflicting_hashes;
 
     let old_dep_set: HashSet<(&str, Option<&str>)> = old_node
         .dependencies

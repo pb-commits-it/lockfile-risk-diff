@@ -1,8 +1,27 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
+
+/// Maximum distinct sample hashes retained per conflicting artifact entry so conflict metadata
+/// stays O(1) per node even when thousands of duplicate copies disagree.
+pub const MAX_CONFLICT_SAMPLE_HASHES: usize = 8;
+
+pub(crate) mod arc_str_slice_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Arc<[Arc<str>]>, s: S) -> Result<S::Ok, S::Error> {
+        let slice: Vec<&str> = val.iter().map(Arc::as_ref).collect();
+        slice.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<[Arc<str>]>, D::Error> {
+        let v = Vec::<String>::deserialize(d)?;
+        Ok(v.into_iter().map(Arc::from).collect())
+    }
+}
 
 pub(crate) mod arc_str_serde {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -286,7 +305,7 @@ pub enum ChecksumKind {
 }
 
 /// Cryptographic digest attached to a specific locked artifact (e.g. crate, tarball, wheel, sdist, go:zip, go:mod).
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct ArtifactChecksum {
     pub artifact_key: String,
     pub kind: ChecksumKind,
@@ -345,6 +364,58 @@ pub struct DepEdge {
     pub target_instance: Option<Arc<str>>,
 }
 
+/// Bounded, cheaply cloneable summary of conflicting checksums observed for a single artifact.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HashConflict {
+    #[serde(with = "arc_str_serde")]
+    pub artifact_key: Arc<str>,
+    #[serde(with = "arc_str_slice_serde")]
+    pub sample_hashes: Arc<[Arc<str>]>,
+    /// Total distinct digests observed (may exceed `sample_hashes.len()` when capped).
+    pub total_distinct: usize,
+}
+
+impl HashConflict {
+    /// Construct a bounded conflict summary from an initial pair of distinct hashes.
+    pub fn from_pair(artifact_key: impl Into<Arc<str>>, first: &str, second: &str) -> Self {
+        let samples: Arc<[Arc<str>]> = Arc::from([Arc::from(first), Arc::from(second)]);
+        Self {
+            artifact_key: artifact_key.into(),
+            sample_hashes: samples,
+            total_distinct: 2,
+        }
+    }
+
+    /// Construct a bounded conflict summary from a slice of distinct hashes (retaining at most
+    /// [`MAX_CONFLICT_SAMPLE_HASHES`] samples).
+    pub fn from_distinct(artifact_key: impl Into<Arc<str>>, hashes: &[String]) -> Self {
+        let samples: Arc<[Arc<str>]> = hashes
+            .iter()
+            .take(MAX_CONFLICT_SAMPLE_HASHES)
+            .map(|h| Arc::from(h.as_str()))
+            .collect();
+        Self {
+            artifact_key: artifact_key.into(),
+            sample_hashes: samples,
+            total_distinct: hashes.len(),
+        }
+    }
+
+    /// Record another distinct hash into this conflict summary without growing `sample_hashes`
+    /// beyond [`MAX_CONFLICT_SAMPLE_HASHES`].
+    pub fn add_distinct_sample(&mut self, hash: &str) {
+        self.total_distinct = self.total_distinct.saturating_add(1);
+        if self.sample_hashes.len() < MAX_CONFLICT_SAMPLE_HASHES
+            && !self.sample_hashes.iter().any(|h| h.as_ref() == hash)
+        {
+            let mut next = Vec::with_capacity(self.sample_hashes.len() + 1);
+            next.extend(self.sample_hashes.iter().cloned());
+            next.push(Arc::from(hash));
+            self.sample_hashes = Arc::from(next);
+        }
+    }
+}
+
 /// Ecosystem-specific structural metadata captured directly from the lockfile.
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LockfileFlags {
@@ -354,7 +425,8 @@ pub struct LockfileFlags {
     pub has_bin: bool,
     pub go_mod_only: bool,
     pub is_pseudo_version: bool,
-    pub conflicting_hashes: Vec<(String, Vec<String>)>,
+    #[serde(default)]
+    pub conflicting_hashes: Vec<HashConflict>,
     pub tarball_name_mismatch: Option<String>,
     pub external_artifact_urls: Vec<String>,
     pub go_replace_target: Option<String>,
@@ -1036,6 +1108,78 @@ pub struct GoSumdbCheck {
     pub checked_artifacts: Vec<String>,
     /// Reason verification failed or could not be attempted.
     pub error: Option<String>,
+}
+
+/// Parse a whitespace-separated Subresource Integrity (SRI) string into `(lowercase_alg, digest)`
+/// pairs, preserving exact case of base64 digests (since SRI base64 values are case-sensitive).
+/// Unrecognized tokens are recorded under `"opaque"` with the full token text.
+pub fn parse_sri_tokens(raw: &str) -> Vec<(String, &str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut tokens = Vec::new();
+    for part in trimmed.split_ascii_whitespace() {
+        if let Some((alg, digest)) = part.split_once('-') {
+            let alg_lower = alg.to_ascii_lowercase();
+            if !digest.is_empty()
+                && matches!(alg_lower.as_str(), "sha512" | "sha384" | "sha256" | "sha1")
+            {
+                tokens.push((alg_lower, digest));
+                continue;
+            }
+        }
+        tokens.push(("opaque".to_string(), part));
+    }
+    tokens
+}
+
+/// Canonical whitespace- and order-normalized SRI string (deduplicated, sorted tokens).
+pub fn normalize_sri_string(raw: &str) -> String {
+    let mut toks: Vec<&str> = raw.split_ascii_whitespace().collect();
+    toks.sort_unstable();
+    toks.dedup();
+    toks.join(" ")
+}
+
+/// Return `true` when two integrity strings are compatible (not conflicting):
+/// - Both share at least one digest algorithm (e.g. `sha512`),
+/// - Neither string contradicts itself on a single algorithm, and
+/// - Every shared algorithm carries the exact same digest (case-sensitive for base64 SRI).
+///
+/// Examples:
+/// - `sha512-A` vs `sha512-A sha1-B` -> `true` (compatible secondary algorithm)
+/// - `sha512-A sha1-B` vs `sha1-B sha512-A` -> `true` (reordered)
+/// - `sha512-A` vs `sha512-B` -> `false` (conflict)
+/// - `sha512-AbC` vs `sha512-abc` -> `false` (case-sensitive base64 conflict)
+/// - `sha512-A` vs `sha256-C` -> `false` (disjoint algorithms)
+pub fn sri_digests_compatible(a: &str, b: &str) -> bool {
+    let ta = parse_sri_tokens(a);
+    let tb = parse_sri_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return ta == tb;
+    }
+    let mut map_a: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (alg, digest) in &ta {
+        map_a.entry(alg.as_str()).or_default().insert(*digest);
+    }
+    let mut map_b: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (alg, digest) in &tb {
+        map_b.entry(alg.as_str()).or_default().insert(*digest);
+    }
+    if map_a.values().any(|s| s.len() > 1) || map_b.values().any(|s| s.len() > 1) {
+        return false;
+    }
+    let mut shared = 0usize;
+    for (alg, set_a) in &map_a {
+        if let Some(set_b) = map_b.get(alg) {
+            if set_a != set_b {
+                return false;
+            }
+            shared += 1;
+        }
+    }
+    shared > 0
 }
 
 /// Normalize a package name within its registry family for dependency-confusion comparison.

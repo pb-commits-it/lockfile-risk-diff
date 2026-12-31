@@ -1,7 +1,7 @@
 use crate::error::LrdError;
 use crate::model::{
     ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, GoReplace, GoRequirement,
-    LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
+    HashConflict, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::{check_field_len, StringInterner, MAX_PACKAGE_NAME_BYTES, MAX_VERSION_BYTES};
 use crate::version::is_go_pseudo_version;
@@ -321,7 +321,7 @@ pub fn parse(content: &str, go_mod: Option<&GoModContext>) -> Result<LockfileGra
             if acc.zip_hashes.len() > 1 {
                 flags
                     .conflicting_hashes
-                    .push(("go:zip".to_string(), acc.zip_hashes));
+                    .push(HashConflict::from_distinct("go:zip", &acc.zip_hashes));
             }
         }
         if let Some(first_mod) = acc.mod_hashes.first() {
@@ -337,7 +337,7 @@ pub fn parse(content: &str, go_mod: Option<&GoModContext>) -> Result<LockfileGra
             if acc.mod_hashes.len() > 1 {
                 flags
                     .conflicting_hashes
-                    .push(("go:mod".to_string(), acc.mod_hashes));
+                    .push(HashConflict::from_distinct("go:mod", &acc.mod_hashes));
             }
         }
 
@@ -599,10 +599,7 @@ example.com/other/lib v1.0.0 h1:EEE=
         assert!(b.direct && b.flags.go_replace_target.is_some());
         assert_eq!(
             b.flags.conflicting_hashes,
-            vec![(
-                "go:zip".to_string(),
-                vec!["h1:X=".to_string(), "h1:Y=".to_string()]
-            )]
+            vec![HashConflict::from_pair("go:zip", "h1:X=", "h1:Y=")]
         );
         let orig = g
             .nodes

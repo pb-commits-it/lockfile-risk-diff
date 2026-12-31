@@ -86,11 +86,12 @@ Run `lockfile-risk-diff replay` to see every case, its expected rules and what f
 
 **v0.2.0 behavior change — HTTPS-only registries:** every `http://` registry, tarball, or artifact
 URL now carries a minimum severity of High `LRD-002`, even for official registry hosts or hosts
-listed in `trusted_registries` (while untrusted `http://` tarball URLs and tarball name/version
-mismatches remain Critical `LRD-002`). Internal mirrors must serve over `https://` — `trusted_registries`
+listed in `trusted_registries` (while untrusted `http://` tarball URLs, tarball name/version
+mismatches, and in-place same-version switches to `git+http://` or untrusted `http://` custom
+registries remain Critical `LRD-002`). Internal mirrors must serve over `https://` — `trusted_registries`
 covers HTTPS custom registries as well as HTTPS npm/pnpm mirrors whose tarball URLs match canonical
-package name and version paths (`/<pkg>/-/<leaf>-<version>.tgz`) — or carry an explicit,
-time-bounded `[[allowlist]]` waiver.
+package name and version paths (`/<pkg>/-/<leaf>-<version>.tgz`, pinned to any non-root path prefix
+configured in the `trusted_registries` URL) — or carry an explicit, time-bounded `[[allowlist]]` waiver.
 
 **Budget-exhaustion `LRD-014` handling:** when a pull request adds tens of thousands of brand-new
 package names and exhausts the 5,000,000-unit Damerau-Levenshtein screening budget, all linear-time
