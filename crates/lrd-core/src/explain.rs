@@ -4,13 +4,14 @@
 //! arena with strict global target, visit, depth, arena-entry, and rendered-byte caps.
 
 use crate::model::{
-    AuditReport, BlastRadius, DepKind, Ecosystem, Finding, GraphDiff, LockfileGraph, NodeKey,
-    PackageSource, RuleId, Severity,
+    arc_str_serde, opt_arc_str_serde, AuditReport, BlastRadius, DepKind, Ecosystem, Finding,
+    GraphDiff, LockfileGraph, NodeKey, PackageSource, RuleId, Severity,
 };
 use crate::report::terminal::sanitize_terminal_text;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt::Write;
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Maximum number of target packages explained in a single `explain` invocation.
 pub const MAX_EXPLAIN_TARGETS: usize = 64;
@@ -79,13 +80,22 @@ pub struct ExplainOptions {
 /// Prefix-trie node merging simple root-to-target witness paths for deterministic ASCII rendering.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WitnessTreeNode {
-    pub label: String,
+    #[serde(with = "arc_str_serde")]
+    pub label: Arc<str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_kind: Option<DepKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub marker: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_context: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_str_serde"
+    )]
+    pub marker: Option<Arc<str>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_str_serde"
+    )]
+    pub peer_context: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<WitnessTreeNode>,
 }
@@ -138,8 +148,8 @@ type RawWitnessPath = Vec<(u32, Option<u32>)>;
 #[derive(Clone)]
 struct EdgeAnnotation {
     kind: DepKind,
-    marker: Option<String>,
-    peer_context: Option<String>,
+    marker: Option<Arc<str>>,
+    peer_context: Option<Arc<str>>,
 }
 
 /// Compact fixed-size parent-pointer arena entry (`16` bytes; zero heap allocation per path state).
@@ -520,26 +530,207 @@ pub fn render_rule_reference_terminal(rref: &RuleReference) -> String {
     out
 }
 
-/// Render an [`ExplainReport`] as JSON while strictly respecting [`MAX_EXPLAIN_RENDER_BYTES`].
-/// If serialization exceeds the cap, trailing targets are dropped with `truncated_output = true`
-/// so the output is always valid JSON within the byte bound.
-pub fn render_explain_json(report: &ExplainReport) -> Result<String, String> {
-    let raw = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
-    if raw.len() <= MAX_EXPLAIN_RENDER_BYTES {
-        return Ok(raw);
-    }
-    let mut bounded = report.clone();
-    bounded.truncated_output = true;
-    while !bounded.targets.is_empty() {
-        bounded.targets.pop();
-        bounded.truncated_targets = bounded.truncated_targets.saturating_add(1);
-        let candidate = serde_json::to_string_pretty(&bounded).map_err(|e| e.to_string())?;
-        if candidate.len() <= MAX_EXPLAIN_RENDER_BYTES {
-            return Ok(candidate);
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    cap: usize,
+    exceeded: bool,
+}
+
+impl BoundedJsonWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap.min(64 * 1024)),
+            cap,
+            exceeded: false,
         }
     }
-    // Even with zero targets, strip long fields if needed (guaranteed tiny).
-    serde_json::to_string(&bounded).map_err(|e| e.to_string())
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.cap {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "explain JSON byte cap exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialize one JSON value pretty-printed and indented by `indent` spaces per line, stopping
+/// immediately without allocating past `cap` bytes. Returns `Ok(Some(text))` when it fits,
+/// `Ok(None)` when `cap` was exceeded, or `Err(msg)` on serialization error.
+fn serialize_pretty_indented_bounded<T: Serialize>(
+    val: &T,
+    indent: usize,
+    cap: usize,
+) -> Result<Option<String>, String> {
+    let mut w = BoundedJsonWriter::new(cap);
+    if let Err(e) = serde_json::to_writer_pretty(&mut w, val) {
+        if w.exceeded {
+            return Ok(None);
+        }
+        return Err(e.to_string());
+    }
+    let raw = String::from_utf8(w.buf).map_err(|e| e.to_string())?;
+    let line_count = raw.bytes().filter(|&b| b == b'\n').count() + 1;
+    let indented_len = raw.len().saturating_add(line_count.saturating_mul(indent));
+    if indented_len > cap {
+        return Ok(None);
+    }
+    let pad = " ".repeat(indent);
+    let mut out = String::with_capacity(indented_len);
+    for (idx, line) in raw.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&pad);
+        out.push_str(line);
+    }
+    Ok(Some(out))
+}
+
+#[derive(Serialize)]
+struct ExplainHeader<'a> {
+    lockfile_path: &'a str,
+    ecosystem: Ecosystem,
+    evaluated_at: &'a str,
+    max_paths_per_target: usize,
+    total_matching_targets: usize,
+    truncated_targets: usize,
+    truncated_output: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_reference: Option<&'a RuleReference>,
+}
+
+fn assemble_explain_json_envelope(
+    report: &ExplainReport,
+    truncated_targets: usize,
+    truncated_output: bool,
+    accepted_targets: &[String],
+) -> Result<String, String> {
+    let header = ExplainHeader {
+        lockfile_path: &report.lockfile_path,
+        ecosystem: report.ecosystem,
+        evaluated_at: &report.evaluated_at,
+        max_paths_per_target: report.max_paths_per_target,
+        total_matching_targets: report.total_matching_targets,
+        truncated_targets,
+        truncated_output,
+        rule_reference: report.rule_reference.as_ref(),
+    };
+    let mut w = BoundedJsonWriter::new(MAX_EXPLAIN_RENDER_BYTES);
+    if let Err(e) = serde_json::to_writer_pretty(&mut w, &header) {
+        if w.exceeded {
+            // Even the header alone exceeded the cap (e.g. a hostile multi-MiB lockfile_path).
+            let compact = serde_json::json!({
+                "lockfile_path": "(truncated)",
+                "ecosystem": report.ecosystem,
+                "evaluated_at": report.evaluated_at,
+                "max_paths_per_target": report.max_paths_per_target,
+                "total_matching_targets": report.total_matching_targets,
+                "truncated_targets": report.total_matching_targets,
+                "truncated_output": true,
+                "targets": [],
+            });
+            return serde_json::to_string_pretty(&compact).map_err(|err| err.to_string());
+        }
+        return Err(e.to_string());
+    }
+    let mut out = String::from_utf8(w.buf).map_err(|e| e.to_string())?;
+    // Replace trailing `\n}` with `,\n  "targets": [...]\n}`.
+    if let Some(prefix) = out.strip_suffix("\n}") {
+        let mut assembled = String::with_capacity(
+            prefix.len() + 32 + accepted_targets.iter().map(|s| s.len() + 2).sum::<usize>(),
+        );
+        assembled.push_str(prefix);
+        if accepted_targets.is_empty() {
+            assembled.push_str(",\n  \"targets\": []\n}");
+        } else {
+            assembled.push_str(",\n  \"targets\": [\n");
+            for (idx, chunk) in accepted_targets.iter().enumerate() {
+                if idx > 0 {
+                    assembled.push_str(",\n");
+                }
+                assembled.push_str(chunk);
+            }
+            assembled.push_str("\n  ]\n}");
+        }
+        out = assembled;
+    }
+    Ok(out)
+}
+
+/// Render an [`ExplainReport`] as JSON while strictly and incrementally enforcing
+/// [`MAX_EXPLAIN_RENDER_BYTES`] during serialization (never serializing an unbounded report
+/// and never cloning `ExplainReport`). Trailing targets beyond the cap are dropped with
+/// `truncated_output = true` so output is always valid JSON within the byte bound.
+pub fn render_explain_json(report: &ExplainReport) -> Result<String, String> {
+    let base_envelope = assemble_explain_json_envelope(
+        report,
+        report.truncated_targets,
+        report.truncated_output,
+        &[],
+    )?;
+    // Reserve headroom for `"targets": [\n...\n  ]` and potential extra digits in `truncated_targets`.
+    let envelope_overhead = base_envelope.len().saturating_add(64);
+    if envelope_overhead >= MAX_EXPLAIN_RENDER_BYTES {
+        return assemble_explain_json_envelope(
+            report,
+            report
+                .truncated_targets
+                .saturating_add(report.targets.len()),
+            true,
+            &[],
+        );
+    }
+
+    let mut used = envelope_overhead;
+    let mut accepted: Vec<String> = Vec::with_capacity(report.targets.len());
+    let mut truncated_output = report.truncated_output;
+    let mut extra_dropped = 0usize;
+
+    for (idx, target) in report.targets.iter().enumerate() {
+        let sep_cost = if accepted.is_empty() { 0 } else { 2 }; // ",\n"
+        let remaining = MAX_EXPLAIN_RENDER_BYTES
+            .saturating_sub(used)
+            .saturating_sub(sep_cost);
+        if remaining < 4 {
+            truncated_output = true;
+            extra_dropped = report.targets.len() - idx;
+            break;
+        }
+        match serialize_pretty_indented_bounded(target, 4, remaining)? {
+            Some(chunk) => {
+                used = used.saturating_add(sep_cost).saturating_add(chunk.len());
+                accepted.push(chunk);
+            }
+            None => {
+                truncated_output = true;
+                extra_dropped = report.targets.len() - idx;
+                break;
+            }
+        }
+    }
+
+    let mut total_truncated = report.truncated_targets.saturating_add(extra_dropped);
+    let mut rendered =
+        assemble_explain_json_envelope(report, total_truncated, truncated_output, &accepted)?;
+    while rendered.len() > MAX_EXPLAIN_RENDER_BYTES && !accepted.is_empty() {
+        accepted.pop();
+        total_truncated = total_truncated.saturating_add(1);
+        truncated_output = true;
+        rendered =
+            assemble_explain_json_envelope(report, total_truncated, truncated_output, &accepted)?;
+    }
+    Ok(rendered)
 }
 
 fn render_tree_children(
@@ -614,13 +805,36 @@ fn package_matches_filter(eco: Ecosystem, filter: &str, name: &str) -> bool {
 
 struct WitnessGraphIndex<'g> {
     keys: Vec<&'g NodeKey>,
-    labels: Vec<String>,
+    labels: Vec<Arc<str>>,
     is_root: Vec<bool>,
     dist_from_root: Vec<u32>,
     edges: Vec<EdgeAnnotation>,
-    /// For each node `v`, incoming `(parent_u, edge_annotation_idx)` sorted by
+    /// For each reachable node `v`, incoming reachable `(parent_u, edge_annotation_idx)` sorted by
     /// `(dist_from_root[u], keys[u])` so shortest lexicographically smallest paths come first.
     rev_adj: Vec<Vec<(u32, u32)>>,
+}
+
+const MAX_WITNESS_LABEL_CHARS: usize = 256;
+
+fn cap_witness_label(s: &str) -> Arc<str> {
+    if s.len() <= MAX_WITNESS_LABEL_CHARS {
+        return Arc::from(s);
+    }
+    let mut end = s.len();
+    for (count, (idx, _)) in s.char_indices().enumerate() {
+        if count == MAX_WITNESS_LABEL_CHARS {
+            end = idx;
+            break;
+        }
+    }
+    if end == s.len() {
+        Arc::from(s)
+    } else {
+        let mut truncated = String::with_capacity(end + 3);
+        truncated.push_str(&s[..end]);
+        truncated.push('…');
+        Arc::from(truncated)
+    }
 }
 
 impl<'g> WitnessGraphIndex<'g> {
@@ -655,9 +869,9 @@ impl<'g> WitnessGraphIndex<'g> {
             };
             is_root[i] = root;
             labels.push(if root && has_explicit_roots {
-                node.raw_name.clone()
+                cap_witness_label(&node.raw_name)
             } else {
-                key.display_id()
+                cap_witness_label(&key.display_id())
             });
 
             let mut seen_target: HashSet<(u32, DepKind, Option<&str>, Option<&str>)> =
@@ -666,16 +880,17 @@ impl<'g> WitnessGraphIndex<'g> {
                 let Some(ref tk) = e.target_key else {
                     continue;
                 };
-                let Some(&ti) = key_to_idx.get(tk) else {
+                let Some(&ti) = key_to_idx.get(tk.as_ref()) else {
                     continue;
                 };
-                let peer = e.target_instance.as_deref().or(e.owner_instance.as_deref());
-                if seen_target.insert((ti, e.kind, e.marker.as_deref(), peer)) {
+                let peer_arc = e.target_instance.as_ref().or(e.owner_instance.as_ref());
+                let peer_str = peer_arc.map(Arc::as_ref);
+                if seen_target.insert((ti, e.kind, e.marker.as_deref(), peer_str)) {
                     let edge_idx = edges.len() as u32;
                     edges.push(EdgeAnnotation {
                         kind: e.kind,
-                        marker: e.marker.clone(),
-                        peer_context: peer.map(ToString::to_string),
+                        marker: e.marker.as_ref().map(Arc::clone),
+                        peer_context: peer_arc.map(Arc::clone),
                     });
                     fwd_adj[i].push(ti);
                     rev_adj[ti as usize].push((i as u32, edge_idx));
@@ -702,8 +917,15 @@ impl<'g> WitnessGraphIndex<'g> {
             }
         }
 
-        // Sort reverse adjacency deterministically by `(dist_from_root, key)`.
-        for parents in &mut rev_adj {
+        // Prune unreachable nodes & unreachable parents up front before sorting so reverse search
+        // never scans dead subgraphs, then sort deterministically by `(dist_from_root, key)`.
+        for (i, parents) in rev_adj.iter_mut().enumerate() {
+            if dist_from_root[i] == u32::MAX {
+                parents.clear();
+                parents.shrink_to_fit();
+                continue;
+            }
+            parents.retain(|&(p, _)| dist_from_root[p as usize] != u32::MAX);
             parents.sort_by(|a, b| {
                 dist_from_root[a.0 as usize]
                     .cmp(&dist_from_root[b.0 as usize])
@@ -795,11 +1017,25 @@ impl<'g> WitnessGraphIndex<'g> {
             }
 
             let parents = &self.rev_adj[entry.node_idx as usize];
-            // Push in reverse priority order so LIFO pops shortest + lexicographically smallest first.
-            for &(p_node, edge_idx) in parents.iter().rev() {
-                if self.dist_from_root[p_node as usize] == u32::MAX {
-                    continue;
+            let arena_room = MAX_WITNESS_ARENA_ENTRIES.saturating_sub(arena.len());
+            let take_count = parents.len().min(arena_room).min(*remaining_visits);
+            if take_count < parents.len() {
+                truncated = true;
+            }
+            if take_count == 0 {
+                if *remaining_visits == 0 || arena.len() >= MAX_WITNESS_ARENA_ENTRIES {
+                    break;
                 }
+                continue;
+            }
+            // Push highest-priority parents in reverse order so LIFO pops shortest +
+            // lexicographically smallest first, charging every parent examined to the budget.
+            for &(p_node, edge_idx) in parents[..take_count].iter().rev() {
+                if *remaining_visits == 0 {
+                    truncated = true;
+                    break;
+                }
+                *remaining_visits -= 1;
                 // Simple-path cycle check: walk ancestor pointers in arena (<= MAX_WITNESS_DEPTH).
                 let mut repeated = false;
                 let mut anc = Some(ai);
@@ -840,7 +1076,7 @@ impl<'g> WitnessGraphIndex<'g> {
                 continue;
             }
             let (root_idx, _) = path[0];
-            let root_label = self.labels[root_idx as usize].clone();
+            let root_label = Arc::clone(&self.labels[root_idx as usize]);
             let root_pos = match roots.iter().position(|n| n.label == root_label) {
                 Some(pos) => pos,
                 None => {
@@ -856,11 +1092,15 @@ impl<'g> WitnessGraphIndex<'g> {
             };
             let mut cur = &mut roots[root_pos];
             for &(node_idx, edge_opt) in &path[1..] {
-                let label = self.labels[node_idx as usize].clone();
+                let label = Arc::clone(&self.labels[node_idx as usize]);
                 let (edge_kind, marker, peer_context) = match edge_opt {
                     Some(ei) => {
                         let ea = &self.edges[ei as usize];
-                        (Some(ea.kind), ea.marker.clone(), ea.peer_context.clone())
+                        (
+                            Some(ea.kind),
+                            ea.marker.as_ref().map(Arc::clone),
+                            ea.peer_context.as_ref().map(Arc::clone),
+                        )
                     }
                     None => (None, None, None),
                 };

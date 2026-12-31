@@ -4,13 +4,24 @@ use crate::model::{
     Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
-use crate::parsers::SelectorIndex;
+use crate::parsers::{
+    charge_edge_budget, check_field_len, SelectorIndex, StringInterner, MAX_MARKER_BYTES,
+    MAX_PACKAGE_NAME_BYTES, MAX_URL_OR_PATH_BYTES, MAX_VERSION_BYTES,
+};
 use crate::version::compare_versions;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 const OFFICIAL_PYPI_HOSTS: &[&str] = &["pypi.org", "files.pythonhosted.org", "pypi.python.org"];
+
+type PoetryEdgeSig = (Option<Arc<NodeKey>>, Arc<str>, DepKind, Option<Arc<str>>);
+
+/// Maximum number of `[[package]]` blocks accepted in a single `poetry.lock`.
+pub const MAX_POETRY_PACKAGES: usize = 100_000;
+/// Maximum multi-version candidate fan-out per single dependency specification in `poetry.lock`.
+pub const MAX_POETRY_CANDIDATES_PER_DEP: usize = 64;
 
 /// Individually reported unresolved required dependencies per lockfile.
 const MAX_UNMATCHED_WARNINGS: usize = 20;
@@ -97,6 +108,16 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         message: e.to_string(),
     })?;
 
+    if raw.package.len() > MAX_POETRY_PACKAGES {
+        return Err(LrdError::Parse {
+            ecosystem: Ecosystem::Poetry,
+            message: format!(
+                "poetry.lock has {} [[package]] entries, exceeding maximum of {MAX_POETRY_PACKAGES}",
+                raw.package.len()
+            ),
+        });
+    }
+
     let format_version = raw
         .metadata
         .as_ref()
@@ -123,7 +144,8 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         .unwrap_or_default();
 
     let mut name_index = SelectorIndex::default();
-    let mut raw_deps: Vec<(NodeKey, Vec<PoetryDep>)> = Vec::with_capacity(raw.package.len());
+    let mut interner = StringInterner::default();
+    let mut raw_deps: Vec<(Arc<NodeKey>, Vec<PoetryDep>)> = Vec::with_capacity(raw.package.len());
 
     for (idx, pkg) in raw.package.into_iter().enumerate() {
         let raw_name = pkg.name.trim().to_string();
@@ -139,6 +161,23 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 ecosystem: Ecosystem::Poetry,
                 message: format!("package '{raw_name}' has empty 'version'"),
             });
+        }
+        check_field_len(
+            Ecosystem::Poetry,
+            "package name",
+            &raw_name,
+            MAX_PACKAGE_NAME_BYTES,
+        )?;
+        check_field_len(
+            Ecosystem::Poetry,
+            "package version",
+            &version,
+            MAX_VERSION_BYTES,
+        )?;
+        if let Some(ref src) = pkg.source {
+            if let Some(ref u) = src.url {
+                check_field_len(Ecosystem::Poetry, "source url", u, MAX_URL_OR_PATH_BYTES)?;
+            }
         }
         let canonical = normalize_pep503(&raw_name);
         let source = parse_poetry_source(
@@ -172,6 +211,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         let mut sdist_count = 0usize;
 
         for f in files {
+            check_field_len(
+                Ecosystem::Poetry,
+                "artifact file name",
+                &f.file,
+                MAX_URL_OR_PATH_BYTES,
+            )?;
             let is_wheel = f.file.ends_with(".whl");
             let prefix = if is_wheel {
                 wheel_count += 1;
@@ -185,6 +230,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 flags.unhashed_artifacts.push(artifact_key);
                 continue;
             };
+            check_field_len(
+                Ecosystem::Poetry,
+                "artifact hash",
+                hash_raw,
+                MAX_URL_OR_PATH_BYTES,
+            )?;
             let (kind, value) = if let Some(hex) = hash_raw.strip_prefix("sha256:") {
                 (ChecksumKind::Sha256Hex, hex.to_ascii_lowercase())
             } else {
@@ -231,10 +282,22 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         let mut seen_non_extra: HashSet<String> = HashSet::new();
 
         for (dep_name, spec) in pkg.dependencies {
+            check_field_len(
+                Ecosystem::Poetry,
+                "dependency name",
+                &dep_name,
+                MAX_PACKAGE_NAME_BYTES,
+            )?;
             let dep_canon = normalize_pep503(&dep_name);
             seen_non_extra.insert(dep_canon.clone());
             match spec {
                 RawPoetryDepSpec::Version(ver) => {
+                    check_field_len(
+                        Ecosystem::Poetry,
+                        "dependency version spec",
+                        &ver,
+                        MAX_VERSION_BYTES,
+                    )?;
                     deps.push(PoetryDep {
                         name: dep_canon,
                         version_spec: Some(ver),
@@ -243,6 +306,22 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                     });
                 }
                 RawPoetryDepSpec::Table(tbl) => {
+                    if let Some(ref v) = tbl.version {
+                        check_field_len(
+                            Ecosystem::Poetry,
+                            "dependency version spec",
+                            v,
+                            MAX_VERSION_BYTES,
+                        )?;
+                    }
+                    if let Some(ref m) = tbl.markers {
+                        check_field_len(
+                            Ecosystem::Poetry,
+                            "dependency marker",
+                            m,
+                            MAX_MARKER_BYTES,
+                        )?;
+                    }
                     deps.push(PoetryDep {
                         name: dep_canon,
                         version_spec: tbl.version,
@@ -256,6 +335,22 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 }
                 RawPoetryDepSpec::List(list) => {
                     for tbl in list {
+                        if let Some(ref v) = tbl.version {
+                            check_field_len(
+                                Ecosystem::Poetry,
+                                "dependency version spec",
+                                v,
+                                MAX_VERSION_BYTES,
+                            )?;
+                        }
+                        if let Some(ref m) = tbl.markers {
+                            check_field_len(
+                                Ecosystem::Poetry,
+                                "dependency marker",
+                                m,
+                                MAX_MARKER_BYTES,
+                            )?;
+                        }
                         deps.push(PoetryDep {
                             name: dep_canon.clone(),
                             version_spec: tbl.version,
@@ -273,6 +368,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
 
         for extra_reqs in pkg.extras.values() {
             for req in extra_reqs {
+                check_field_len(
+                    Ecosystem::Poetry,
+                    "extra requirement",
+                    req,
+                    MAX_MARKER_BYTES,
+                )?;
                 if let Some(extra_name) = parse_extra_requirement_name(req) {
                     let extra_canon = normalize_pep503(extra_name);
                     if !extra_canon.is_empty() && !seen_non_extra.contains(&extra_canon) {
@@ -287,16 +388,16 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             }
         }
 
-        let key = NodeKey::new(
+        let key = Arc::new(NodeKey::new(
             Ecosystem::Poetry,
             &canonical,
             &version,
             source.canonical_key(),
-        );
+        ));
         name_index.insert(&canonical, &key);
-        raw_deps.push((key.clone(), deps));
+        raw_deps.push((Arc::clone(&key), deps));
 
-        if let Some(existing) = graph.nodes.get_mut(&key) {
+        if let Some(existing) = graph.nodes.get_mut(key.as_ref()) {
             existing.flags.dev_only &= flags.dev_only;
             existing.flags.optional_only &= flags.optional_only;
             existing.flags.has_wheels |= flags.has_wheels;
@@ -315,9 +416,9 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             }
         } else {
             graph.nodes.insert(
-                key.clone(),
+                (*key).clone(),
                 PackageNode {
-                    key,
+                    key: (*key).clone(),
                     raw_name,
                     source,
                     checksums,
@@ -330,13 +431,16 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         }
     }
 
-    // Resolve dependency edges across multi-version candidates.
+    // Resolve dependency edges across multi-version candidates with strict fan-out & total-edge caps.
     let mut unmatched_required = 0usize;
+    let mut total_edges = 0usize;
     for (owner_key, deps) in raw_deps {
         let mut edges = Vec::new();
-        let mut seen: HashSet<(Option<NodeKey>, String, DepKind, Option<String>)> = HashSet::new();
+        let mut seen: HashSet<PoetryEdgeSig> = HashSet::new();
         for dep in deps {
-            let resolved = resolve_poetry_dep(&name_index, &dep);
+            let dep_name_arc = interner.intern(&dep.name);
+            let marker_arc = interner.intern_opt(dep.marker.as_deref());
+            let resolved = resolve_poetry_dep(&name_index, &dep)?;
             if resolved.is_empty() {
                 if matches!(dep.kind, DepKind::Normal | DepKind::Dev | DepKind::Build) {
                     unmatched_required += 1;
@@ -349,14 +453,21 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                         ));
                     }
                 }
-                let sig = (None, dep.name.clone(), dep.kind, dep.marker.clone());
+                let sig = (
+                    None,
+                    Arc::clone(&dep_name_arc),
+                    dep.kind,
+                    marker_arc.as_ref().map(Arc::clone),
+                );
                 if seen.insert(sig) {
+                    charge_edge_budget(Ecosystem::Poetry, &mut total_edges, 1)?;
+                    let ver_arc = interner.intern_opt(dep.version_spec.as_deref());
                     edges.push(DepEdge {
-                        target_name: dep.name,
-                        target_version: dep.version_spec,
+                        target_name: dep_name_arc,
+                        target_version: ver_arc,
                         target_key: None,
                         kind: dep.kind,
-                        marker: dep.marker,
+                        marker: marker_arc,
                         owner_instance: None,
                         target_instance: None,
                     });
@@ -365,25 +476,27 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             }
             for tk in resolved {
                 let sig = (
-                    Some(tk.clone()),
-                    dep.name.clone(),
+                    Some(Arc::clone(&tk)),
+                    Arc::clone(&dep_name_arc),
                     dep.kind,
-                    dep.marker.clone(),
+                    marker_arc.as_ref().map(Arc::clone),
                 );
                 if seen.insert(sig) {
+                    charge_edge_budget(Ecosystem::Poetry, &mut total_edges, 1)?;
+                    let ver_arc = interner.intern(&tk.version);
                     edges.push(DepEdge {
-                        target_name: dep.name.clone(),
-                        target_version: Some(tk.version.clone()),
+                        target_name: Arc::clone(&dep_name_arc),
+                        target_version: Some(ver_arc),
                         target_key: Some(tk),
                         kind: dep.kind,
-                        marker: dep.marker.clone(),
+                        marker: marker_arc.as_ref().map(Arc::clone),
                         owner_instance: None,
                         target_instance: None,
                     });
                 }
             }
         }
-        if let Some(node) = graph.nodes.get_mut(&owner_key) {
+        if let Some(node) = graph.nodes.get_mut(owner_key.as_ref()) {
             node.dependencies.extend(edges);
         }
     }
@@ -397,7 +510,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
 
     // Attach synthetic workspace root to every source SCC (covering all in-degree-0 nodes AND
     // any pure dependency cycles) via iterative Tarjan's SCC.
-    attach_synthetic_poetry_root(&mut graph);
+    attach_synthetic_poetry_root(&mut graph, &mut interner, &mut total_edges)?;
 
     Ok(graph)
 }
@@ -482,30 +595,53 @@ fn parse_extra_requirement_name(req: &str) -> Option<&str> {
     }
 }
 
-fn resolve_poetry_dep(name_index: &SelectorIndex, dep: &PoetryDep) -> Vec<NodeKey> {
+fn resolve_poetry_dep(
+    name_index: &SelectorIndex,
+    dep: &PoetryDep,
+) -> Result<Vec<Arc<NodeKey>>, LrdError> {
     let Some(candidates) = name_index.candidates(&dep.name) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if candidates.len() == 1 {
-        return vec![candidates[0].clone()];
+        return Ok(vec![Arc::clone(&candidates[0])]);
     }
     if let Some(ref spec) = dep.version_spec {
         let trimmed = spec.trim();
         if let Some(exact) = name_index.first_match(&dep.name, Some(trimmed), None) {
-            return vec![exact.clone()];
+            return Ok(vec![Arc::clone(exact)]);
         }
-        let matched: Vec<NodeKey> = candidates
-            .iter()
-            .filter(|k| poetry_version_matches(&k.version, trimmed).unwrap_or(false))
-            .cloned()
-            .collect();
+        let mut matched: Vec<Arc<NodeKey>> = Vec::new();
+        for k in candidates {
+            if poetry_version_matches(&k.version, trimmed).unwrap_or(false) {
+                if matched.len() >= MAX_POETRY_CANDIDATES_PER_DEP {
+                    return Err(LrdError::Parse {
+                        ecosystem: Ecosystem::Poetry,
+                        message: format!(
+                            "dependency '{}' ({trimmed}) matches more than {MAX_POETRY_CANDIDATES_PER_DEP} locked versions",
+                            dep.name
+                        ),
+                    });
+                }
+                matched.push(Arc::clone(k));
+            }
+        }
         if !matched.is_empty() {
-            return matched;
+            return Ok(matched);
         }
     }
     // Multiple candidates exist and constraint did not narrow to a strict subset:
-    // link all locked candidates for this package name so every marker variant stays reachable.
-    candidates.to_vec()
+    // fail closed if unconstrained fan-out exceeds the per-dependency cap.
+    if candidates.len() > MAX_POETRY_CANDIDATES_PER_DEP {
+        return Err(LrdError::Parse {
+            ecosystem: Ecosystem::Poetry,
+            message: format!(
+                "dependency '{}' fans out across {} locked versions, exceeding maximum of {MAX_POETRY_CANDIDATES_PER_DEP}",
+                dep.name,
+                candidates.len()
+            ),
+        });
+    }
+    Ok(candidates.iter().map(Arc::clone).collect())
 }
 
 /// Evaluate basic Poetry / PEP 440 version constraint clauses (`*`, `==`, `!=`, `>=`, `<=`,
@@ -601,9 +737,13 @@ fn tilde_upper_bound(v: &str) -> Option<String> {
 /// Attach a synthetic `poetry-project` workspace root to the lexicographically smallest `NodeKey`
 /// in every source strongly connected component (zero incoming cross-SCC edges), using an
 /// iterative O(V + E) Tarjan's SCC pass so pure dependency cycles are always 100% reachable.
-fn attach_synthetic_poetry_root(graph: &mut LockfileGraph) {
+fn attach_synthetic_poetry_root(
+    graph: &mut LockfileGraph,
+    interner: &mut StringInterner,
+    total_edges: &mut usize,
+) -> Result<(), LrdError> {
     if graph.nodes.is_empty() {
-        return;
+        return Ok(());
     }
     // `graph.nodes` is a BTreeMap, so `keys` is already sorted in ascending lexicographical order.
     let keys: Vec<NodeKey> = graph.nodes.keys().cloned().collect();
@@ -617,7 +757,7 @@ fn attach_synthetic_poetry_root(graph: &mut LockfileGraph) {
             let mut targets = BTreeSet::new();
             for e in &node.dependencies {
                 if let Some(ref tk) = e.target_key {
-                    if let Some(&ti) = key_to_idx.get(tk) {
+                    if let Some(&ti) = key_to_idx.get(tk.as_ref()) {
                         targets.insert(ti);
                     }
                 }
@@ -724,10 +864,11 @@ fn attach_synthetic_poetry_root(graph: &mut LockfileGraph) {
         } else {
             DepKind::Normal
         };
+        charge_edge_budget(Ecosystem::Poetry, total_edges, 1)?;
         root_edges.push(DepEdge {
-            target_name: tk.name.clone(),
-            target_version: Some(tk.version.clone()),
-            target_key: Some(tk.clone()),
+            target_name: interner.intern(&tk.name),
+            target_version: Some(interner.intern(&tk.version)),
+            target_key: Some(Arc::new(tk.clone())),
             kind,
             marker: None,
             owner_instance: None,
@@ -749,6 +890,7 @@ fn attach_synthetic_poetry_root(graph: &mut LockfileGraph) {
             line: Some(1),
         },
     );
+    Ok(())
 }
 
 fn collect_package_header_lines(content: &str) -> Vec<usize> {
@@ -830,18 +972,18 @@ pytest = [
         assert!(req
             .dependencies
             .iter()
-            .any(|e| e.target_name == "urllib3" && e.kind == DepKind::Normal));
+            .any(|e| e.target_name.as_ref() == "urllib3" && e.kind == DepKind::Normal));
         assert!(req
             .dependencies
             .iter()
-            .any(|e| e.target_name == "pysocks" && e.kind == DepKind::Optional));
+            .any(|e| e.target_name.as_ref() == "pysocks" && e.kind == DepKind::Optional));
         let pytest = g.nodes.values().find(|n| n.key.name == "pytest").unwrap();
         assert!(pytest.flags.dev_only);
         let root = g.nodes.get(&g.roots[0]).unwrap();
         assert!(root
             .dependencies
             .iter()
-            .any(|e| e.target_name == "pytest" && e.kind == DepKind::Dev));
+            .any(|e| e.target_name.as_ref() == "pytest" && e.kind == DepKind::Dev));
     }
 
     #[test]
@@ -873,7 +1015,7 @@ content-hash = "abcd"
         let root = g.nodes.get(&g.roots[0]).unwrap();
         assert_eq!(root.dependencies.len(), 1);
         // Lexicographically smallest key in the cycle `{alpha, beta}` is `alpha`.
-        assert_eq!(root.dependencies[0].target_name, "alpha");
+        assert_eq!(root.dependencies[0].target_name.as_ref(), "alpha");
 
         // Diff from empty confirms both nodes in the cycle have non-empty intro paths.
         let empty = parse("").unwrap();

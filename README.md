@@ -70,7 +70,7 @@ Run `lockfile-risk-diff replay` to see every case, its expected rules and what f
 | Rule | Default | Fires when |
 |---|---|---|
 | LRD-001 | Critical | A locked `(name, version)` keeps its version but its digest changes, or two digests conflict |
-| LRD-002 | Critical | A package moves off its official HTTPS registry: tarball URL, git, custom registry, `go.mod` replace, local path (Medium); plaintext `http://` registry/tarball/artifact URL or HTTPS-to-HTTP downgrade (High, even for official or `trusted_registries` hosts); dependency-confusion switch from any non-official source (`custom_registry`, `git`, `tarball_url`, `path`, or former workspace member) to an official registry (High); a git dependency moving to another revision at the same version (High) |
+| LRD-002 | Critical | A package moves off its official HTTPS registry: tarball URL, git, custom registry, `go.mod` replace, local path (Medium); official-host tarball path/name/version mismatch or query/fragment spoofing (Critical); plaintext `http://` registry/tarball/artifact URL or HTTPS-to-HTTP downgrade (at least High, even for official or `trusted_registries` hosts; untrusted `http://` tarballs and mismatched tarballs stay Critical); dependency-confusion switch or name collision between any non-official/workspace package (`workspace`, `custom_registry`, `git`, `tarball_url`, `path`) in base or head and an official-registry package (High); a git dependency moving to another revision at the same version (High) |
 | LRD-003 | High (Critical, Medium or Low in the cases listed) | A package archive adds or changes an install/build hook: npm lifecycle scripts, `binding.gyp`, `build.rs`, proc-macros, `setup.py` cmdclass, custom build backends, wheel `.pth` startup code, cgo, `//go:generate`, `init()` exec. Hooks are compared by content hash, per corresponding artifact (wheels are paired by file name without the version, i.e. build tag and full platform tags, falling back to the same abi/platform; artifacts are never merged, and an artifact without a counterpart has all its hooks treated as new). Payload indicators are download-and-run, encoded `eval`/`exec`, `.pth` imports and `os/exec` in `init()`. New hook: Critical with payload indicators, otherwise High; on a newly added package a clean `build.rs`, proc-macro or `//go:generate` is Low. Changed hook: Critical if it gains an indicator, otherwise High (lifecycle command, build backend, `.pth` line), Medium (`binding.gyp`, `setup.py`, `init()` exec; `build.rs`, proc-macro, cgo, `//go:generate` with existing indicators) or Low (`build.rs`, proc-macro, cgo, `//go:generate` without indicators). pnpm `requiresBuild` or npm `hasInstallScript` turning on is High, an unsafe archive (traversal, bomb, zip header tampering) is High, and an archive that cannot be fully inspected is Medium |
 | LRD-004 | Critical | The locked digest disagrees with registry metadata or the signed Go checksum database |
 | LRD-005 | High < 24 h, Medium < 7 d | The locked release was published inside the freshness window |
@@ -85,8 +85,11 @@ Run `lockfile-risk-diff replay` to see every case, its expected rules and what f
 | LRD-014 | High | A policy waiver governance check fails (`fail_on_expired_waiver` or `max_waiver_days`), or typosquat edit-distance screening exhausts its aggregate work budget (permanently non-suppressible and non-downgradable) |
 
 **v0.2.0 behavior change — HTTPS-only registries:** every `http://` registry, tarball, or artifact
-URL now raises High `LRD-002`, even for official registry hosts or hosts listed in
-`trusted_registries`. Internal mirrors must serve over `https://` or carry an explicit,
+URL now carries a minimum severity of High `LRD-002`, even for official registry hosts or hosts
+listed in `trusted_registries` (while untrusted `http://` tarball URLs and tarball name/version
+mismatches remain Critical `LRD-002`). Internal mirrors must serve over `https://` — `trusted_registries`
+covers HTTPS custom registries as well as HTTPS npm/pnpm mirrors whose tarball URLs match canonical
+package name and version paths (`/<pkg>/-/<leaf>-<version>.tgz`) — or carry an explicit,
 time-bounded `[[allowlist]]` waiver.
 
 **Budget-exhaustion `LRD-014` handling:** when a pull request adds tens of thousands of brand-new
@@ -97,6 +100,8 @@ and the audit emits a **High, non-suppressible, non-downgradable `LRD-014`** fin
 edit-distance screening fails closed under the default `--fail-on high`. Because `LRD-014` has no
 waiver path, explicitly lowering `--fail-on` (for example `--fail-on critical` or `--fail-on none`)
 is the intentional operator override for bulk initial imports of tens of thousands of new packages.
+Note that `--fail-on critical` also stops failing the run on other High findings, so inspect the
+full report offline first before overriding `--fail-on`.
 
 Scores: a package scores the sum of its active finding weights (capped at 100); the PR scores
 the highest package plus 10 for each other package with a High or Critical finding (capped at
@@ -251,6 +256,9 @@ expires = "2027-03-01T00:00:00Z"
 ```
 
 Policy invariants:
+- In CI `git-diff` runs, load `--policy` from the trusted base branch/ref (or a protected CI path
+  outside the pull-request checkout) rather than from the PR head tree so an untrusted PR cannot
+  weaken its own policy rules or waivers.
 - Unknown fields, duplicate JSON keys (including `\uXXXX`-escaped duplicates), and duplicate or
   case-alias rule keys (`"LRD-009"` and `"lrd-009"`) are rejected fail-closed in both TOML and JSON.
 - `[[denylist]]` (`LRD-013`) and governance (`LRD-014`) findings are permanently unwaivable,

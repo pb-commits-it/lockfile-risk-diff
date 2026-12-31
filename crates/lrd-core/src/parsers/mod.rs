@@ -7,44 +7,117 @@ pub mod uv_lock;
 
 use crate::error::LrdError;
 use crate::model::{Ecosystem, LockfileGraph, NodeKey};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+
+/// Maximum accepted npm/pnpm package name length (npm registry hard limit).
+pub const MAX_NPM_PACKAGE_NAME_BYTES: usize = 214;
+/// Maximum accepted general package/module name length across non-npm ecosystems.
+pub const MAX_PACKAGE_NAME_BYTES: usize = 512;
+/// Maximum accepted package version string length.
+pub const MAX_VERSION_BYTES: usize = 256;
+/// Maximum accepted environment-marker or peer-context string length.
+pub const MAX_MARKER_BYTES: usize = 1024;
+/// Maximum accepted source URL, file name, or lockfile key path length.
+pub const MAX_URL_OR_PATH_BYTES: usize = 4096;
+/// Maximum total dependency edges materialized for a single lockfile graph.
+pub const MAX_GRAPH_EDGES: usize = 250_000;
+
+/// Fail closed if a parsed lockfile field exceeds its byte budget.
+pub(crate) fn check_field_len(
+    ecosystem: Ecosystem,
+    field: &str,
+    value: &str,
+    max_bytes: usize,
+) -> Result<(), LrdError> {
+    if value.len() > max_bytes {
+        return Err(LrdError::Parse {
+            ecosystem,
+            message: format!(
+                "{field} length ({} bytes) exceeds maximum allowed {max_bytes} bytes",
+                value.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Fail closed if cumulative materialized dependency edges exceed [`MAX_GRAPH_EDGES`].
+pub(crate) fn charge_edge_budget(
+    ecosystem: Ecosystem,
+    total_edges: &mut usize,
+    add: usize,
+) -> Result<(), LrdError> {
+    let next = total_edges.saturating_add(add);
+    if next > MAX_GRAPH_EDGES {
+        return Err(LrdError::Parse {
+            ecosystem,
+            message: format!(
+                "lockfile dependency edge count exceeds maximum budget of {MAX_GRAPH_EDGES}"
+            ),
+        });
+    }
+    *total_edges = next;
+    Ok(())
+}
+
+/// Per-parse string interner sharing `Arc<str>` across graph edges without repeated heap clones.
+#[derive(Default)]
+pub(crate) struct StringInterner {
+    strings: HashSet<Arc<str>>,
+}
+
+impl StringInterner {
+    pub(crate) fn intern(&mut self, s: &str) -> Arc<str> {
+        if let Some(existing) = self.strings.get(s) {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(s);
+        self.strings.insert(Arc::clone(&arc));
+        arc
+    }
+
+    pub(crate) fn intern_opt(&mut self, s: Option<&str>) -> Option<Arc<str>> {
+        s.map(|v| self.intern(v))
+    }
+}
 
 /// Locked packages indexed for dependency-selector resolution. The first package (in lockfile
 /// order) with a name and an optional version and/or canonical source key is found by hash
 /// lookup, so resolving many references to a name shared by many packages stays linear.
 #[derive(Default)]
 pub(crate) struct SelectorIndex {
-    by_name: HashMap<String, Vec<NodeKey>>,
-    by_version: HashMap<(String, String), NodeKey>,
-    by_source: HashMap<(String, String), NodeKey>,
-    by_both: HashMap<(String, String, String), NodeKey>,
+    by_name: HashMap<String, Vec<Arc<NodeKey>>>,
+    by_version: HashMap<(String, String), Arc<NodeKey>>,
+    by_source: HashMap<(String, String), Arc<NodeKey>>,
+    by_both: HashMap<(String, String, String), Arc<NodeKey>>,
 }
 
 impl SelectorIndex {
     /// Record `key` as a package called `name` (the name dependency references use).
-    pub(crate) fn insert(&mut self, name: &str, key: &NodeKey) {
+    pub(crate) fn insert(&mut self, name: &str, key: &Arc<NodeKey>) {
         self.by_name
             .entry(name.to_string())
             .or_default()
-            .push(key.clone());
+            .push(Arc::clone(key));
         self.by_version
             .entry((name.to_string(), key.version.clone()))
-            .or_insert_with(|| key.clone());
+            .or_insert_with(|| Arc::clone(key));
         self.by_source
             .entry((name.to_string(), key.source_key.clone()))
-            .or_insert_with(|| key.clone());
+            .or_insert_with(|| Arc::clone(key));
         self.by_both
             .entry((
                 name.to_string(),
                 key.version.clone(),
                 key.source_key.clone(),
             ))
-            .or_insert_with(|| key.clone());
+            .or_insert_with(|| Arc::clone(key));
     }
 
     /// Every package called `name`, in lockfile order.
-    pub(crate) fn candidates(&self, name: &str) -> Option<&[NodeKey]> {
+    pub(crate) fn candidates(&self, name: &str) -> Option<&[Arc<NodeKey>]> {
         self.by_name.get(name).map(Vec::as_slice)
     }
 
@@ -54,7 +127,7 @@ impl SelectorIndex {
         name: &str,
         version: Option<&str>,
         source_key: Option<&str>,
-    ) -> Option<&NodeKey> {
+    ) -> Option<&Arc<NodeKey>> {
         let n = name.to_string();
         match (version, source_key) {
             (Some(v), Some(s)) => self.by_both.get(&(n, v.to_string(), s.to_string())),

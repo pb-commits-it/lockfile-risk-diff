@@ -4,6 +4,52 @@
 use crate::model::{Ecosystem, PackageSource, RegistryFamily};
 use std::collections::BTreeMap;
 
+/// True if `s` is a syntactic URI with an RFC 3986 scheme and non-empty authority (`scheme://...`),
+/// rejecting placeholder strings such as `"(missing poetry url)"`, `"go.mod replace ..."`, or
+/// `"unknown-poetry-source:..."`.
+pub(crate) fn is_valid_sbom_url(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let mut scheme_bytes = scheme.bytes();
+    let Some(first) = scheme_bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty() && !authority.starts_with('(')
+}
+
+fn is_valid_git_vcs_url(s: &str) -> bool {
+    if is_valid_sbom_url(s) {
+        return true;
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some((user, after_at)) = trimmed.split_once('@') {
+        if !user.is_empty() {
+            if let Some((host, path)) = after_at.split_once(':') {
+                return !host.is_empty()
+                    && !path.is_empty()
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+            }
+        }
+    }
+    false
+}
+
 /// Build an RFC-compliant Package URL (`pkg:...`) for a locked package and source.
 ///
 /// - Official registry packages emit canonical registry PURLs (`cargo`, `npm`, `pypi`, `golang`).
@@ -81,17 +127,28 @@ pub fn build_purl(
             let mut qualifiers: BTreeMap<&'static str, String> = BTreeMap::new();
             match source {
                 PackageSource::CustomRegistry { url } => {
-                    qualifiers.insert("repository_url", percent_encode_qualifier_value(url));
+                    if is_valid_sbom_url(url) {
+                        qualifiers.insert("repository_url", percent_encode_qualifier_value(url));
+                    }
                 }
                 PackageSource::TarballUrl { url } => {
-                    qualifiers.insert("download_url", percent_encode_qualifier_value(url));
+                    if is_valid_sbom_url(url) {
+                        qualifiers.insert("download_url", percent_encode_qualifier_value(url));
+                    }
                 }
                 PackageSource::Git { url, rev, .. } => {
-                    let raw_vcs = match rev.as_deref().filter(|r| !r.trim().is_empty()) {
-                        Some(r) => format!("git+{url}@{r}"),
-                        None => format!("git+{url}"),
-                    };
-                    qualifiers.insert("vcs_url", percent_encode_qualifier_value(&raw_vcs));
+                    if is_valid_git_vcs_url(url) {
+                        let base = if url.starts_with("git+") {
+                            url.to_string()
+                        } else {
+                            format!("git+{url}")
+                        };
+                        let raw_vcs = match rev.as_deref().filter(|r| !r.trim().is_empty()) {
+                            Some(r) => format!("{base}@{r}"),
+                            None => base,
+                        };
+                        qualifiers.insert("vcs_url", percent_encode_qualifier_value(&raw_vcs));
+                    }
                 }
                 PackageSource::OfficialRegistry { .. }
                 | PackageSource::Path { .. }

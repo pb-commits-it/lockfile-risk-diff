@@ -2,13 +2,15 @@ use crate::archive::{
     compute_go_dirhash_h1, diff_archive_hooks, diff_artifact_hooks, inspect_archive,
     ArchiveInspection, HookDelta,
 };
-use crate::model::{ArchiveCoverage, ArtifactChecksum};
 use crate::model::{
-    AuditReport, ChecksumKind, Ecosystem, Finding, GoSumdbCheck, GraphDiff, LockfileGraph,
-    MutatedPackage, PackageNode, PackageRisk, PackageSource, RuleId, Severity, TransparencyMode,
-    TransparencyReport, Verdict, VersionDirection,
+    dependency_confusion_name_key, AuditReport, ChecksumKind, Ecosystem, Finding, GoSumdbCheck,
+    GraphDiff, LockfileGraph, MutatedPackage, PackageNode, PackageRisk, PackageSource,
+    RegistryFamily, RuleId, Severity, TransparencyMode, TransparencyReport, Verdict,
+    VersionDirection,
 };
+use crate::model::{ArchiveCoverage, ArtifactChecksum};
 use crate::parsers::go_sum::is_local_replace_path;
+use crate::parsers::pnpm_lock::{matches_npm_registry_tarball_layout, OFFICIAL_NPM_HOSTS};
 use crate::time_util::{format_rfc3339_utc, parse_rfc3339_utc};
 use crate::transparency::{
     artifact_file_name, verify_go_sumdb_proof, ArchiveTarget, EvidenceError, EvidenceOrigin,
@@ -90,6 +92,8 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
             ));
         }
 
+        let mut emitted_dep_confusion = false;
+        let mut emitted_critical_lrd002 = false;
         if m.source_changed {
             let handled_by_switch = check_registry_host_switch(
                 &m.old_node.source,
@@ -98,15 +102,26 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                 &lf,
                 opts,
                 &mut findings,
+                &mut emitted_dep_confusion,
             );
+            if handled_by_switch
+                && findings.last().is_some_and(|f| {
+                    f.rule_id == RuleId::Lrd002
+                        && f.severity == Severity::Critical
+                        && f.package_name == m.new_node.key.name
+                })
+            {
+                emitted_critical_lrd002 = true;
+            }
             if !handled_by_switch
                 && !m.new_node.source.is_official_or_workspace()
-                && !is_trusted_registry_source(&m.new_node.source, &opts.trusted_registries)
+                && !is_trusted_registry_node(&m.new_node, &opts.trusted_registries)
             {
-                // A switch to a local path/directory is Medium (as for newly added path deps);
-                // a new revision of the same git repository is High (as for a newly added git
-                // source: different code under an unchanged version); an insecure http:// switch
-                // is High; other redirects to non-official remote sources stay Critical.
+                // A switch to a local path/directory is Medium; a new revision of the same git
+                // repository is High; an insecure http:// switch is floored at High and NEVER
+                // downgraded below its HTTPS-equivalent severity (so untrusted http:// tarballs
+                // and tarball name/version mismatches remain Critical); other redirects to
+                // non-official remote sources stay Critical.
                 let same_git_repo = matches!(
                     (&m.old_node.source, &m.new_node.source),
                     (PackageSource::Git { url: a, .. }, PackageSource::Git { url: b, .. }) if a == b
@@ -114,17 +129,27 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                 let insecure_http =
                     source_url(&m.new_node.source).is_some_and(is_insecure_http_url);
                 let was_https = source_url(&m.old_node.source).is_some_and(is_https_url);
+                let https_sev = https_equivalent_source_severity(&m.new_node, opts);
                 let (severity, weight) = if matches!(m.new_node.source, PackageSource::Path { .. })
                 {
                     (Severity::Medium, 20)
-                } else if same_git_repo
-                    || (insecure_http
-                        && is_official_host_url(source_url(&m.new_node.source).unwrap_or("")))
-                {
+                } else if same_git_repo {
                     (Severity::High, 35)
+                } else if insecure_http {
+                    if https_sev.is_none() {
+                        (Severity::High, 35)
+                    } else {
+                        match https_sev {
+                            Some((Severity::Critical, w, _)) => (Severity::Critical, w),
+                            _ => (Severity::Critical, 45),
+                        }
+                    }
                 } else {
                     (Severity::Critical, 45)
                 };
+                if severity == Severity::Critical {
+                    emitted_critical_lrd002 = true;
+                }
                 let summary = if same_git_repo {
                     format!(
                         "Git revision changed in place for {}@{}: {} -> {}",
@@ -150,20 +175,50 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                         m.new_node.source.describe()
                     )
                 };
+                let mut ev = vec![
+                    format!("old source: {}", m.old_node.source.describe()),
+                    format!("new source: {}", m.new_node.source.describe()),
+                ];
+                if let Some(ref mismatch) = m.new_node.flags.tarball_name_mismatch {
+                    ev.push(mismatch.clone());
+                }
                 findings.push(make_finding(
                     RuleId::Lrd002,
                     severity,
                     weight,
                     &m.new_node,
                     summary,
-                    vec![
-                        format!("old source: {}", m.old_node.source.describe()),
-                        format!("new source: {}", m.new_node.source.describe()),
-                    ],
+                    ev,
                     &m.intro_path,
                     &lf,
                 ));
             }
+        }
+        if !emitted_critical_lrd002 {
+            if let Some(ref mismatch) = m.new_node.flags.tarball_name_mismatch {
+                findings.push(make_finding(
+                    RuleId::Lrd002,
+                    Severity::Critical,
+                    45,
+                    &m.new_node,
+                    format!(
+                        "Tarball package-name/version mismatch on {}@{}",
+                        m.new_node.key.name, m.new_node.key.version
+                    ),
+                    vec![mismatch.clone()],
+                    &m.intro_path,
+                    &lf,
+                ));
+            }
+        }
+        if !emitted_dep_confusion {
+            check_dependency_confusion_collision(
+                &m.new_node,
+                diff,
+                &m.intro_path,
+                &lf,
+                &mut findings,
+            );
         }
 
         check_node_external_artifacts(&m.new_node, &m.intro_path, &lf, &mut findings);
@@ -171,7 +226,7 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
         if m.checksums_removed.is_empty() {
             // Same rule (and exemptions: git, tarball, path and workspace sources) as for
             // added packages, so e.g. a path -> registry switch without hashes is flagged.
-            check_missing_checksum(&m.new_node, &m.intro_path, &lf, &mut findings);
+            check_missing_checksum(&m.new_node, &m.intro_path, &lf, opts, &mut findings);
         } else {
             check_removed_checksums(m, &lf, &mut findings);
         }
@@ -225,10 +280,11 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
     for a in &diff.added {
         let node = &a.node;
         check_node_source_override(node, &a.intro_path, &lf, opts, &mut findings);
+        check_dependency_confusion_collision(node, diff, &a.intro_path, &lf, &mut findings);
         check_node_external_artifacts(node, &a.intro_path, &lf, &mut findings);
         check_node_conflicting_hashes(node, &a.intro_path, &lf, &mut findings);
         check_node_unpinned_or_pseudo(node, &a.intro_path, &lf, &mut findings);
-        check_missing_checksum(node, &a.intro_path, &lf, &mut findings);
+        check_missing_checksum(node, &a.intro_path, &lf, opts, &mut findings);
 
         if node.flags.requires_build {
             let (flag_name, eco_label) = match node.key.ecosystem {
@@ -311,6 +367,7 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
 
         for nn in &u.new_nodes {
             let mut handled_by_switch = false;
+            let mut emitted_dep_confusion = false;
             for on in &u.old_nodes {
                 if on.source.canonical_key() != nn.source.canonical_key()
                     && check_registry_host_switch(
@@ -320,6 +377,7 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
                         &lf,
                         opts,
                         &mut findings,
+                        &mut emitted_dep_confusion,
                     )
                 {
                     handled_by_switch = true;
@@ -328,10 +386,13 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
             if !handled_by_switch {
                 check_node_source_override(nn, &u.intro_path, &lf, opts, &mut findings);
             }
+            if !emitted_dep_confusion {
+                check_dependency_confusion_collision(nn, diff, &u.intro_path, &lf, &mut findings);
+            }
             check_node_external_artifacts(nn, &u.intro_path, &lf, &mut findings);
             check_node_conflicting_hashes(nn, &u.intro_path, &lf, &mut findings);
             check_node_unpinned_or_pseudo(nn, &u.intro_path, &lf, &mut findings);
-            check_missing_checksum(nn, &u.intro_path, &lf, &mut findings);
+            check_missing_checksum(nn, &u.intro_path, &lf, opts, &mut findings);
 
             if old_had_wheels && nn.flags.sdist_only {
                 findings.push(make_finding(
@@ -488,22 +549,26 @@ pub fn evaluate_typosquat_rules_with_budget(
             PackageSource::Workspace | PackageSource::Path { .. }
         );
         // Linear O(len) checks (categorical non-ASCII/grammar, scope, delimiter, skeleton,
-        // token permutation, affix) ALWAYS execute unconditionally outside the DL work budget.
-        let hit =
-            if let Some(fast) = index.check_fast_o_len(&added.node.key.name, is_registry_sourced) {
-                Some(fast)
-            } else if !scratch.budget_exhausted() {
-                let dl = index.check_dl_with_budget(&added.node.key.name, &mut scratch);
-                if scratch.budget_exhausted() {
-                    unscreened_dl += 1;
-                    None
-                } else {
-                    dl
-                }
-            } else {
+        // token permutation, affix) execute with bounded scope splits; DL screening runs under
+        // `scratch`'s work budget.
+        let hit = if let Some(fast) = index.check_fast_o_len_with_budget(
+            &added.node.key.name,
+            is_registry_sourced,
+            &mut scratch,
+        ) {
+            Some(fast)
+        } else if !scratch.budget_exhausted() {
+            let dl = index.check_dl_with_budget(&added.node.key.name, &mut scratch);
+            if scratch.budget_exhausted() {
                 unscreened_dl += 1;
                 None
-            };
+            } else {
+                dl
+            }
+        } else {
+            unscreened_dl += 1;
+            None
+        };
 
         if let Some(hit) = hit {
             let origin_label = if hit.from_repo_sibling {
@@ -1995,14 +2060,17 @@ fn is_official_host_url(url: &str) -> bool {
 }
 
 /// Host of an HTTPS registry URL, tolerating Cargo `registry+` / `sparse+` prefixes.
-/// Rejects `http://` and ambiguous authorities.
+/// Rejects `http://`, userinfo (`@` in the authority), and ambiguous authorities while allowing
+/// `@scope` in URL paths (such as scoped npm mirror tarballs).
 fn https_registry_host(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let bare = trimmed
         .strip_prefix("sparse+")
         .or_else(|| trimmed.strip_prefix("registry+"))
         .unwrap_or(trimmed);
-    if bare.contains('\\') || bare.contains('@') {
+    let (_, rest) = bare.split_once("://")?;
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if bare.contains('\\') || authority.contains('@') {
         return None;
     }
     crate::model::extract_https_url_host(bare)
@@ -2015,10 +2083,24 @@ fn any_registry_host(url: &str) -> Option<String> {
         .strip_prefix("sparse+")
         .or_else(|| trimmed.strip_prefix("registry+"))
         .unwrap_or(trimmed);
-    if bare.contains('\\') || bare.contains('@') {
+    let (_, rest) = bare.split_once("://")?;
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if bare.contains('\\') || authority.contains('@') {
         return None;
     }
     crate::model::extract_url_host(bare)
+}
+
+fn is_host_in_trusted(host: &str, trusted: &[String]) -> bool {
+    trusted.iter().any(|t| {
+        let t = t.trim();
+        let want = if t.contains("://") {
+            https_registry_host(t)
+        } else {
+            Some(t.trim_end_matches('/').to_ascii_lowercase())
+        };
+        want.is_some_and(|w| !w.is_empty() && w == host)
+    })
 }
 
 /// Whether a `CustomRegistry` source points at a host listed in policy `trusted_registries`
@@ -2031,22 +2113,138 @@ pub fn is_trusted_registry_source(source: &PackageSource, trusted: &[String]) ->
     let Some(host) = https_registry_host(url) else {
         return false;
     };
-    trusted.iter().any(|t| {
-        let t = t.trim();
-        let want = if t.contains("://") {
-            https_registry_host(t)
-        } else {
-            Some(t.trim_end_matches('/').to_ascii_lowercase())
-        };
-        want.is_some_and(|w| !w.is_empty() && w == host)
-    })
+    is_host_in_trusted(&host, trusted)
+}
+
+/// Whether `node` comes from an HTTPS host in `trusted_registries`, including npm/pnpm corporate
+/// registry mirrors whose tarball URLs strictly match canonical `/<pkg>/-/<leaf>-<version>.tgz`
+/// layout (with optional prefix segments and zero tarball-name/version mismatch).
+fn is_trusted_registry_node(node: &PackageNode, trusted: &[String]) -> bool {
+    match &node.source {
+        PackageSource::CustomRegistry { url } => {
+            https_registry_host(url).is_some_and(|h| is_host_in_trusted(&h, trusted))
+        }
+        PackageSource::TarballUrl { url }
+            if node.key.ecosystem.registry_family() == RegistryFamily::Npm =>
+        {
+            node.flags.tarball_name_mismatch.is_none()
+                && https_registry_host(url).is_some_and(|h| is_host_in_trusted(&h, trusted))
+                && matches_npm_registry_tarball_layout(&node.key.name, &node.key.version, url, true)
+                    .is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn is_trusted_old_source(source: &PackageSource, eco: Ecosystem, trusted: &[String]) -> bool {
+    match source {
+        PackageSource::CustomRegistry { url } => {
+            https_registry_host(url).is_some_and(|h| is_host_in_trusted(&h, trusted))
+        }
+        PackageSource::TarballUrl { url } if eco.registry_family() == RegistryFamily::Npm => {
+            https_registry_host(url).is_some_and(|h| is_host_in_trusted(&h, trusted))
+        }
+        _ => false,
+    }
+}
+
+/// Compute the severity `node.source` would receive if its transport were `https://`.
+/// Plaintext `http://` only ever *raises* severity to at least High (35) and must never
+/// downgrade a Critical (45) non-official tarball URL or tarball name/version mismatch.
+fn https_equivalent_source_severity(
+    node: &PackageNode,
+    opts: &AuditOptions,
+) -> Option<(Severity, u8, &'static str)> {
+    if node.flags.tarball_name_mismatch.is_some() {
+        return Some((
+            Severity::Critical,
+            45,
+            "tarball package-name/version mismatch",
+        ));
+    }
+    match &node.source {
+        PackageSource::TarballUrl { url } => {
+            if node.key.ecosystem.registry_family() == RegistryFamily::Npm {
+                if let Some(host) = any_registry_host(url) {
+                    if OFFICIAL_NPM_HOSTS.contains(&host.as_str()) {
+                        return None;
+                    }
+                    if is_host_in_trusted(&host, &opts.trusted_registries)
+                        && matches_npm_registry_tarball_layout(
+                            &node.key.name,
+                            &node.key.version,
+                            url,
+                            true,
+                        )
+                        .is_ok()
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some((Severity::Critical, 45, "non-official tarball URL"))
+        }
+        PackageSource::CustomRegistry { url } => {
+            if is_official_host_url(url)
+                || any_registry_host(url)
+                    .as_deref()
+                    .is_some_and(|h| is_host_in_trusted(h, &opts.trusted_registries))
+            {
+                None
+            } else {
+                Some((Severity::High, 35, "non-official registry source"))
+            }
+        }
+        PackageSource::Git { .. } => Some((Severity::High, 35, "git source override")),
+        PackageSource::Path { .. } => Some((Severity::Medium, 20, "local path override")),
+        PackageSource::OfficialRegistry { .. } | PackageSource::Workspace => None,
+    }
+}
+
+/// Flag any changed official-registry node whose package name (within the lockfile's registry
+/// family) collides with a workspace, path, git, custom-registry, or tarball package in base OR
+/// head — even when the private/workspace copy remains in head alongside the public package.
+fn check_dependency_confusion_collision(
+    node: &PackageNode,
+    diff: &GraphDiff,
+    intro_path: &[String],
+    lf: &Option<String>,
+    findings: &mut Vec<Finding>,
+) {
+    let PackageSource::OfficialRegistry { url } = &node.source else {
+        return;
+    };
+    let norm = dependency_confusion_name_key(diff.ecosystem.registry_family(), &node.key.name);
+    let Some(private_descs) = diff.private_sources_by_name.get(&norm) else {
+        return;
+    };
+    let mut ev: Vec<String> = private_descs
+        .iter()
+        .map(|d| format!("colliding private/workspace source: {d}"))
+        .collect();
+    ev.push(format!("official source: {}", node.source.describe()));
+    findings.push(make_finding(
+        RuleId::Lrd002,
+        Severity::High,
+        35,
+        node,
+        format!(
+            "Potential dependency confusion: {}@{} from official registry ({url}) collides with non-official/workspace package of the same name",
+            node.key.name, node.key.version
+        ),
+        ev,
+        intro_path,
+        lf,
+    ));
 }
 
 /// Evaluate generalized dependency-confusion switches, registry-host switches, and HTTPS -> HTTP
 /// transport downgrades across both version updates and in-place mutations.
 ///
-/// Returns `true` when this function emitted a specific switch/downgrade finding covering
+/// Returns `true` when this function emitted a specific switch/downgrade finding fully covering
 /// `new_node.source` (preventing duplicate generic `check_node_source_override` findings).
+/// Never suppresses a Critical classification of `new_node`.
+#[allow(clippy::too_many_arguments)]
 fn check_registry_host_switch(
     old_source: &PackageSource,
     new_node: &PackageNode,
@@ -2054,10 +2252,13 @@ fn check_registry_host_switch(
     lf: &Option<String>,
     opts: &AuditOptions,
     findings: &mut Vec<Finding>,
+    emitted_dep_confusion: &mut bool,
 ) -> bool {
     match (old_source, &new_node.source) {
         // 1. Generalized dependency confusion: ANY non-official source moving to OfficialRegistry
         //    under the same package name is High LRD-002 regardless of `trusted_registries`.
+        //    If the new official URL also has a Critical tarball mismatch, return `false` so
+        //    the Critical mismatch finding is still emitted too.
         (
             PackageSource::CustomRegistry { .. }
             | PackageSource::Git { .. }
@@ -2065,6 +2266,7 @@ fn check_registry_host_switch(
             | PackageSource::Path { .. },
             PackageSource::OfficialRegistry { url },
         ) => {
+            *emitted_dep_confusion = true;
             findings.push(make_finding(
                 RuleId::Lrd002,
                 Severity::High,
@@ -2083,37 +2285,60 @@ fn check_registry_host_switch(
                 intro_path,
                 lf,
             ));
-            true
+            new_node.flags.tarball_name_mismatch.is_none()
         }
-        // 2. HTTPS -> HTTP downgrade onto an official or previously-HTTPS host.
+        // 2. HTTPS -> HTTP downgrade: severity is max(High, https-equivalent severity of new_node),
+        //    so downgrading onto an untrusted http:// tarball or mismatched tarball stays Critical.
         (old_s, new_s)
             if source_url(old_s).is_some_and(is_https_url)
                 && source_url(new_s).is_some_and(is_insecure_http_url) =>
         {
             let new_url = source_url(new_s).unwrap_or("");
-            findings.push(make_finding(
-                RuleId::Lrd002,
-                Severity::High,
-                35,
-                new_node,
+            let https_sev = https_equivalent_source_severity(new_node, opts);
+            let (severity, weight, reason) = match https_sev {
+                Some((s, w, r)) if s > Severity::High => (s, w, Some(r)),
+                _ => (Severity::High, 35, None),
+            };
+            let mut ev = vec![
+                format!("old source: {}", old_s.describe()),
+                format!("new source: {}", new_s.describe()),
+            ];
+            if let Some(r) = reason {
+                ev.push(format!("{r}: {new_url}"));
+            }
+            if let Some(ref mismatch) = new_node.flags.tarball_name_mismatch {
+                ev.push(mismatch.clone());
+            }
+            let summary = if severity == Severity::Critical {
+                format!(
+                    "HTTPS-to-HTTP transport downgrade to untrusted/mismatched tarball on {}@{} ({new_url})",
+                    new_node.key.name, new_node.key.version
+                )
+            } else {
                 format!(
                     "HTTPS-to-HTTP transport downgrade on {}@{} ({new_url})",
                     new_node.key.name, new_node.key.version
-                ),
-                vec![
-                    format!("old source: {}", old_s.describe()),
-                    format!("new source: {}", new_s.describe()),
-                ],
+                )
+            };
+            findings.push(make_finding(
+                RuleId::Lrd002,
+                severity,
+                weight,
+                new_node,
+                summary,
+                ev,
                 intro_path,
                 lf,
             ));
             true
         }
-        // 3. OfficialRegistry -> CustomRegistry (trusted host gets Medium audit notice; untrusted
-        //    or insecure HTTP falls through to generic High/Critical override check).
-        (PackageSource::OfficialRegistry { .. }, PackageSource::CustomRegistry { url })
-            if !is_insecure_http_url(url)
-                && is_trusted_registry_source(&new_node.source, &opts.trusted_registries) =>
+        // 3. OfficialRegistry -> trusted custom registry (or trusted HTTPS npm mirror with valid
+        //    tarball path layout): Medium audit notice.
+        (
+            PackageSource::OfficialRegistry { .. },
+            PackageSource::CustomRegistry { url } | PackageSource::TarballUrl { url },
+        ) if !is_insecure_http_url(url)
+            && is_trusted_registry_node(new_node, &opts.trusted_registries) =>
         {
             findings.push(make_finding(
                 RuleId::Lrd002,
@@ -2133,16 +2358,20 @@ fn check_registry_host_switch(
             ));
             true
         }
-        // 4. CustomRegistry(host_a) -> CustomRegistry(host_b) with host_a != host_b.
+        // 4. CustomRegistry/trusted-mirror(host_a) -> CustomRegistry/trusted-mirror(host_b).
         (
-            PackageSource::CustomRegistry { url: old_u },
-            PackageSource::CustomRegistry { url: new_u },
+            PackageSource::CustomRegistry { url: old_u } | PackageSource::TarballUrl { url: old_u },
+            PackageSource::CustomRegistry { url: new_u } | PackageSource::TarballUrl { url: new_u },
         ) if !is_insecure_http_url(new_u) => {
             let old_h = any_registry_host(old_u);
             let new_h = any_registry_host(new_u);
             if old_h != new_h {
-                let both_trusted = is_trusted_registry_source(old_source, &opts.trusted_registries)
-                    && is_trusted_registry_source(&new_node.source, &opts.trusted_registries);
+                let both_trusted =
+                    is_trusted_old_source(
+                        old_source,
+                        new_node.key.ecosystem,
+                        &opts.trusted_registries,
+                    ) && is_trusted_registry_node(new_node, &opts.trusted_registries);
                 if both_trusted {
                     findings.push(make_finding(
                         RuleId::Lrd002,
@@ -2179,23 +2408,46 @@ fn check_node_source_override(
     opts: &AuditOptions,
     findings: &mut Vec<Finding>,
 ) {
-    // Plaintext http:// registry, tarball, or git URLs are ALWAYS High LRD-002 (weight 35),
-    // even for official hosts or hosts listed in `trusted_registries`.
+    // Plaintext http:// acts as a severity floor of High (35) and NEVER downgrades a Critical (45)
+    // non-official tarball URL or tarball package-name/version mismatch.
     if let Some(url) = source_url(&node.source) {
         if is_insecure_http_url(url) {
+            let https_sev = https_equivalent_source_severity(node, opts);
+            let (severity, weight, reason) = match https_sev {
+                Some((s, w, r)) if s > Severity::High => (s, w, Some(r)),
+                _ => (Severity::High, 35, None),
+            };
             let mut ev = vec![format!("insecure plaintext HTTP URL: {url}")];
+            if let Some(r) = reason {
+                ev.push(format!("{r}: {url}"));
+            }
             if let Some(ref mismatch) = node.flags.tarball_name_mismatch {
                 ev.push(mismatch.clone());
             }
-            findings.push(make_finding(
-                RuleId::Lrd002,
-                Severity::High,
-                35,
-                node,
+            let summary = if severity == Severity::Critical {
+                if node.flags.tarball_name_mismatch.is_some() {
+                    format!(
+                        "Insecure plaintext HTTP tarball package-name/version mismatch on {}@{} ({url})",
+                        node.key.name, node.key.version
+                    )
+                } else {
+                    format!(
+                        "Insecure plaintext HTTP direct tarball URL override on {}@{} ({url})",
+                        node.key.name, node.key.version
+                    )
+                }
+            } else {
                 format!(
                     "Insecure plaintext HTTP source on {}@{} ({url})",
                     node.key.name, node.key.version
-                ),
+                )
+            };
+            findings.push(make_finding(
+                RuleId::Lrd002,
+                severity,
+                weight,
+                node,
+                summary,
                 ev,
                 intro_path,
                 lf,
@@ -2203,7 +2455,7 @@ fn check_node_source_override(
             return;
         }
     }
-    if is_trusted_registry_source(&node.source, &opts.trusted_registries) {
+    if is_trusted_registry_node(node, &opts.trusted_registries) {
         return;
     }
     match &node.source {
@@ -2424,6 +2676,7 @@ fn check_missing_checksum(
     node: &PackageNode,
     intro_path: &[String],
     lf: &Option<String>,
+    opts: &AuditOptions,
     findings: &mut Vec<Finding>,
 ) {
     // Bundled dependencies (`inBundle`/`bundled`) inherit tarball integrity from their enclosing
@@ -2431,10 +2684,11 @@ fn check_missing_checksum(
     if node.flags.in_bundle && node.flags.unhashed_artifacts.is_empty() {
         return;
     }
-    if matches!(
+    if (matches!(
         node.source,
         PackageSource::OfficialRegistry { .. } | PackageSource::CustomRegistry { .. }
-    ) && node.checksums.is_empty()
+    ) || is_trusted_registry_node(node, &opts.trusted_registries))
+        && node.checksums.is_empty()
     {
         findings.push(make_finding(
             RuleId::Lrd012,
@@ -2731,6 +2985,7 @@ pub fn build_report(
             ecosystem: node.key.ecosystem,
             registry_family: node.key.ecosystem.registry_family(),
             name: node.key.name.clone(),
+            raw_name: Some(node.raw_name.clone()),
             version: node.key.version.clone(),
             old_version,
             source_key: node.key.source_key.clone(),

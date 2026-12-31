@@ -1,22 +1,34 @@
 use crate::error::LrdError;
 use crate::model::{
-    extract_https_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem,
-    LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
+    extract_https_url_host, extract_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
+    Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
+use crate::parsers::{
+    charge_edge_budget, check_field_len, StringInterner, MAX_MARKER_BYTES,
+    MAX_NPM_PACKAGE_NAME_BYTES, MAX_PACKAGE_NAME_BYTES, MAX_URL_OR_PATH_BYTES, MAX_VERSION_BYTES,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::Marker;
 use yaml_rust2::{Yaml, YamlLoader};
 
-const OFFICIAL_NPM_HOSTS: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com"];
+pub(crate) const OFFICIAL_NPM_HOSTS: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com"];
 const MAX_YAML_EVENTS: usize = 2_000_000;
 /// pnpm lockfiles nest at most ~6 levels; anything far deeper is hostile input.
 const MAX_YAML_DEPTH: usize = 64;
 
 type RawDepSpec = (String, String, DepKind);
+/// Deferred edge batch `(owner_key, owner_peer_instance, raw_dep_specs)`.
+type DeferredEdgeBatch = (Arc<NodeKey>, Option<Arc<str>>, Vec<RawDepSpec>);
 /// (target name, target version, owner instance, target instance) used to deduplicate edges.
-type EdgeId = (String, Option<String>, Option<String>, Option<String>);
+type EdgeId = (
+    Arc<str>,
+    Option<Arc<str>>,
+    Option<Arc<str>>,
+    Option<Arc<str>>,
+);
 
 /// Parse a `pnpm-lock.yaml` (v6 or v9) document into a `LockfileGraph`.
 pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
@@ -41,13 +53,15 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         .unwrap_or_else(|| "9.0".to_string());
 
     let mut graph = LockfileGraph::new(Ecosystem::Pnpm, format_version.clone());
-    let mut name_ver_index: HashMap<(String, String), NodeKey> = HashMap::new();
-    let mut name_only_index: HashMap<String, Vec<NodeKey>> = HashMap::new();
+    let mut name_ver_index: HashMap<(String, String), Arc<NodeKey>> = HashMap::new();
+    let mut name_only_index: HashMap<String, Vec<Arc<NodeKey>>> = HashMap::new();
+    let mut interner = StringInterner::default();
+    let mut total_edges = 0usize;
     // (owner artifact node, owner resolution instance, raw dependency specs). A package node is
     // the artifact identity (name, version, source: what checksums describe); pnpm may resolve
     // it several times in different peer-dependency contexts, each with its own edges, so every
     // edge remembers the owner instance it belongs to and the target instance it leads to.
-    let mut deferred_edges: Vec<(NodeKey, Option<String>, Vec<RawDepSpec>)> = Vec::new();
+    let mut deferred_edges: Vec<DeferredEdgeBatch> = Vec::new();
     // Conflicting integrity values already recorded, per (package, artifact key): many peer
     // variants of one package cost O(1) each instead of a rescan of the recorded values.
     let mut recorded_conflicts: HashSet<(NodeKey, String, String)> = HashSet::new();
@@ -67,8 +81,31 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             if name.is_empty() {
                 continue;
             }
+            let max_name = if inline_url.is_some() {
+                MAX_PACKAGE_NAME_BYTES
+            } else {
+                MAX_NPM_PACKAGE_NAME_BYTES
+            };
+            check_field_len(Ecosystem::Pnpm, "package name", &name, max_name)?;
+            let max_ver = if version.contains("://") {
+                MAX_URL_OR_PATH_BYTES
+            } else {
+                MAX_VERSION_BYTES
+            };
+            check_field_len(Ecosystem::Pnpm, "package version", &version, max_ver)?;
+            let peer = peer_suffix(raw_key);
+            if let Some(ref p) = peer {
+                check_field_len(Ecosystem::Pnpm, "peer context", p, MAX_MARKER_BYTES)?;
+            }
+            let peer_arc = interner.intern_opt(peer.as_deref());
 
             let res_hash = yaml_get(entry, "resolution").and_then(|y| y.as_hash());
+            if let Some(tb) = res_hash
+                .and_then(|h| yaml_get_str(h, "tarball"))
+                .or(inline_url.as_deref())
+            {
+                check_field_len(Ecosystem::Pnpm, "tarball URL", tb, MAX_URL_OR_PATH_BYTES)?;
+            }
             let mut flags = LockfileFlags::default();
             let (source, mut checksums) = classify_pnpm_resolution(
                 &name,
@@ -85,7 +122,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 .and_then(|y| y.as_bool())
                 .unwrap_or(false);
 
-            let key = NodeKey::new(Ecosystem::Pnpm, &name, &version, source.canonical_key());
+            let key = Arc::new(NodeKey::new(
+                Ecosystem::Pnpm,
+                &name,
+                &version,
+                source.canonical_key(),
+            ));
 
             let mut edges_spec = Vec::new();
             collect_pnpm_dep_map(
@@ -100,7 +142,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             );
 
             // Merge if multiple peer-suffixed v6 keys resolve to the same (name, version, source).
-            if let Some(existing) = graph.nodes.get_mut(&key) {
+            if let Some(existing) = graph.nodes.get_mut(key.as_ref()) {
                 existing.flags.requires_build |= flags.requires_build;
                 existing.flags.has_bin |= flags.has_bin;
                 if existing.flags.tarball_name_mismatch.is_none() {
@@ -119,7 +161,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                             if let Some((_, values)) = conflicts.iter_mut().find(|(k, _)| *k == ak)
                             {
                                 if recorded_conflicts.insert((
-                                    key.clone(),
+                                    (*key).clone(),
                                     ak.clone(),
                                     ck.value.clone(),
                                 )) {
@@ -127,12 +169,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                                 }
                             } else {
                                 recorded_conflicts.insert((
-                                    key.clone(),
+                                    (*key).clone(),
                                     ak.clone(),
                                     prev_value.clone(),
                                 ));
                                 recorded_conflicts.insert((
-                                    key.clone(),
+                                    (*key).clone(),
                                     ak.clone(),
                                     ck.value.clone(),
                                 ));
@@ -142,11 +184,11 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                         Some(_) => {}
                     }
                 }
-                deferred_edges.push((key.clone(), peer_suffix(raw_key), edges_spec));
+                deferred_edges.push((Arc::clone(&key), peer_arc, edges_spec));
             } else {
                 let line = line_map.get(raw_key).copied();
                 let node = PackageNode {
-                    key: key.clone(),
+                    key: (*key).clone(),
                     raw_name: name.clone(),
                     source,
                     checksums,
@@ -155,10 +197,13 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                     flags,
                     line,
                 };
-                name_ver_index.insert((name.clone(), version.clone()), key.clone());
-                name_only_index.entry(name).or_default().push(key.clone());
-                deferred_edges.push((key.clone(), peer_suffix(raw_key), edges_spec));
-                graph.nodes.insert(key, node);
+                name_ver_index.insert((name.clone(), version.clone()), Arc::clone(&key));
+                name_only_index
+                    .entry(name)
+                    .or_default()
+                    .push(Arc::clone(&key));
+                deferred_edges.push((Arc::clone(&key), peer_arc, edges_spec));
+                graph.nodes.insert((*key).clone(), node);
             }
         }
     }
@@ -187,6 +232,15 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             };
             let (name, version, _url) = parse_pnpm_package_key(snap_key);
             if let Some(owner_key) = name_ver_index.get(&(name, version)).cloned() {
+                let peer = peer_suffix(snap_key);
+                if let Some(ref p) = peer {
+                    check_field_len(
+                        Ecosystem::Pnpm,
+                        "snapshot peer context",
+                        p,
+                        MAX_MARKER_BYTES,
+                    )?;
+                }
                 let mut edges_spec = Vec::new();
                 collect_pnpm_dep_map(
                     yaml_get(snap_hash, "dependencies"),
@@ -199,7 +253,8 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                     &mut edges_spec,
                 );
                 if !edges_spec.is_empty() {
-                    deferred_edges.push((owner_key, peer_suffix(snap_key), edges_spec));
+                    let peer_arc = interner.intern_opt(peer.as_deref());
+                    deferred_edges.push((owner_key, peer_arc, edges_spec));
                 }
             }
         }
@@ -212,6 +267,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             let Some(imp_name) = imp_key.as_str() else {
                 continue;
             };
+            check_field_len(
+                Ecosystem::Pnpm,
+                "importer path",
+                imp_name,
+                MAX_URL_OR_PATH_BYTES,
+            )?;
             let Some(imp_hash) = imp_val.as_hash() else {
                 continue;
             };
@@ -228,10 +289,10 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     }
 
     for (imp_name, imp_deps) in importers_list {
-        let root_key = NodeKey::new(Ecosystem::Pnpm, &imp_name, "", "workspace");
-        graph.roots.push(root_key.clone());
+        let root_key = Arc::new(NodeKey::new(Ecosystem::Pnpm, &imp_name, "", "workspace"));
+        graph.roots.push((*root_key).clone());
         let root_node = PackageNode {
-            key: root_key.clone(),
+            key: (*root_key).clone(),
             raw_name: imp_name,
             source: PackageSource::Workspace,
             checksums: BTreeMap::new(),
@@ -240,20 +301,30 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             flags: LockfileFlags::default(),
             line: Some(1),
         };
-        graph.nodes.insert(root_key.clone(), root_node);
+        graph.nodes.insert((*root_key).clone(), root_node);
         deferred_edges.push((root_key, None, imp_deps));
     }
 
-    // 4. Resolve deferred edges into concrete NodeKeys (deduplicated).
+    // 4. Resolve deferred edges into concrete NodeKeys (deduplicated, with interned strings).
     let mut direct_targets = Vec::new();
-    let mut seen_edges: HashMap<NodeKey, HashSet<EdgeId>> = HashMap::new();
+    let mut seen_edges: HashMap<Arc<NodeKey>, HashSet<EdgeId>> = HashMap::new();
     let roots: HashSet<NodeKey> = graph.roots.iter().cloned().collect();
     for (owner_key, owner_instance, specs) in deferred_edges {
-        let owner_is_root = roots.contains(&owner_key);
+        let owner_is_root = roots.contains(owner_key.as_ref());
         let mut resolved = Vec::new();
         for (dep_name, dep_ver_spec, kind) in specs {
             let (resolved_name, resolved_ver) = parse_pnpm_dep_version(&dep_name, &dep_ver_spec);
-            let target_instance = peer_suffix(&dep_ver_spec);
+            check_field_len(
+                Ecosystem::Pnpm,
+                "dependency name",
+                &resolved_name,
+                MAX_PACKAGE_NAME_BYTES,
+            )?;
+            let target_instance_raw = peer_suffix(&dep_ver_spec);
+            if let Some(ref ti) = target_instance_raw {
+                check_field_len(Ecosystem::Pnpm, "target peer context", ti, MAX_MARKER_BYTES)?;
+            }
+            let target_instance = interner.intern_opt(target_instance_raw.as_deref());
             let target_key = name_ver_index
                 .get(&(resolved_name.clone(), resolved_ver.clone()))
                 .cloned()
@@ -265,33 +336,36 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 });
             if owner_is_root {
                 if let Some(ref tk) = target_key {
-                    direct_targets.push(tk.clone());
+                    direct_targets.push(Arc::clone(tk));
                 }
             }
+            let target_name_arc = interner.intern(&resolved_name);
+            let target_version_arc = if resolved_ver.is_empty() {
+                None
+            } else {
+                Some(interner.intern(&resolved_ver))
+            };
             resolved.push(DepEdge {
-                target_name: resolved_name,
-                target_version: if resolved_ver.is_empty() {
-                    None
-                } else {
-                    Some(resolved_ver)
-                },
+                target_name: target_name_arc,
+                target_version: target_version_arc,
                 target_key,
                 kind,
                 marker: None,
-                owner_instance: owner_instance.clone(),
+                owner_instance: owner_instance.as_ref().map(Arc::clone),
                 target_instance,
             });
         }
-        if let Some(node) = graph.nodes.get_mut(&owner_key) {
-            let seen = seen_edges.entry(owner_key.clone()).or_default();
+        if let Some(node) = graph.nodes.get_mut(owner_key.as_ref()) {
+            let seen = seen_edges.entry(Arc::clone(&owner_key)).or_default();
             for edge in resolved {
                 let id = (
-                    edge.target_name.clone(),
-                    edge.target_version.clone(),
-                    edge.owner_instance.clone(),
-                    edge.target_instance.clone(),
+                    Arc::clone(&edge.target_name),
+                    edge.target_version.as_ref().map(Arc::clone),
+                    edge.owner_instance.as_ref().map(Arc::clone),
+                    edge.target_instance.as_ref().map(Arc::clone),
                 );
                 if seen.insert(id) {
+                    charge_edge_budget(Ecosystem::Pnpm, &mut total_edges, 1)?;
                     node.dependencies.push(edge);
                 }
             }
@@ -299,7 +373,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     }
 
     for tk in direct_targets {
-        if let Some(node) = graph.nodes.get_mut(&tk) {
+        if let Some(node) = graph.nodes.get_mut(tk.as_ref()) {
             node.direct = true;
         }
     }
@@ -460,7 +534,7 @@ fn load_validated_document(
 
 fn classify_pnpm_resolution(
     pkg_name: &str,
-    _pkg_ver: &str,
+    pkg_ver: &str,
     inline_url: Option<&str>,
     res_hash: Option<&yaml_rust2::yaml::Hash>,
     flags: &mut LockfileFlags,
@@ -523,7 +597,10 @@ fn classify_pnpm_resolution(
     }
 
     if let Some(tb) = tarball {
-        if let Some(mismatch) = check_tarball_name_mismatch(pkg_name, tb) {
+        let official_host = extract_url_host(tb)
+            .as_deref()
+            .is_some_and(|h| OFFICIAL_NPM_HOSTS.contains(&h));
+        if let Some(mismatch) = check_tarball_name_mismatch(pkg_name, pkg_ver, tb, official_host) {
             flags.tarball_name_mismatch = Some(mismatch);
         }
         let official = extract_https_url_host(tb)
@@ -553,17 +630,236 @@ fn classify_pnpm_resolution(
     )
 }
 
-/// Detect classic pnpm/npm lockfile injection where a package key like `lodash@4.17.21`
-/// has `resolution.tarball` pointing to a tarball named for a completely different package.
-pub(crate) fn check_tarball_name_mismatch(pkg_name: &str, tarball_url: &str) -> Option<String> {
+fn valid_registry_prefix_segments(segs: &[&str]) -> bool {
+    segs.iter().all(|seg| {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return false;
+        }
+        let lower = seg.to_ascii_lowercase();
+        !lower.contains("%2e") && !lower.contains("%2f") && !lower.contains("%5c")
+    })
+}
+
+/// Strictly validate that an npm/pnpm tarball URL matches canonical registry path layout:
+/// - Unscoped: `/<name>/-/<name>-<version>.tgz`
+/// - Scoped: `/@<scope>/<name>/-/<name>-<version>.tgz` (or canonical `/@<scope>%2f<name>/-/<name>-<version>.tgz`)
+///
+/// Rejects queries (`?`), fragments (`#`), path traversal, extra segments (unless
+/// `allow_prefix_path` is true for corporate registry mirrors such as Artifactory/Nexus), scope
+/// smuggling (`/@attacker/lodash` for unscoped `lodash`), prefix spoofing (`lodash-es` for
+/// `lodash`), and version mismatches.
+pub(crate) fn matches_npm_registry_tarball_layout(
+    pkg_name: &str,
+    pkg_ver: &str,
+    tarball_url: &str,
+    allow_prefix_path: bool,
+) -> Result<(), String> {
+    if extract_url_host(tarball_url).is_none() {
+        return Err(format!(
+            "tarball URL '{tarball_url}' has malformed or ambiguous authority"
+        ));
+    }
+    if tarball_url.contains('?') || tarball_url.contains('#') {
+        return Err(format!(
+            "registry tarball URL '{tarball_url}' must not contain query or fragment components"
+        ));
+    }
+    let Some((_, rest)) = tarball_url.split_once("://") else {
+        return Err(format!("tarball URL '{tarball_url}' is missing scheme"));
+    };
+    let Some(slash_idx) = rest.find('/') else {
+        return Err(format!("tarball URL '{tarball_url}' is missing path"));
+    };
+    let path = &rest[slash_idx..];
+    if path.contains("//") || path.contains('\\') {
+        return Err(format!(
+            "registry tarball path '{path}' contains empty or invalid path segments"
+        ));
+    }
+    if pkg_ver.is_empty()
+        || pkg_ver.contains('/')
+        || pkg_ver.contains('?')
+        || pkg_ver.contains('#')
+        || pkg_ver.contains('\\')
+        || pkg_ver.contains('%')
+        || pkg_ver.contains("://")
+        || pkg_ver == "."
+        || pkg_ver == ".."
+    {
+        return Err(format!(
+            "registry tarball path '{path}' cannot match package '{pkg_name}@{pkg_ver}'"
+        ));
+    }
+    let Some((before_dash, filename)) = path.split_once("/-/") else {
+        return Err(format!(
+            "registry tarball path '{path}' does not follow canonical '/<pkg>/-/<file>.tgz' layout for '{pkg_name}@{pkg_ver}'"
+        ));
+    };
+    if filename.contains('/') || filename.contains('%') || filename.contains('\\') {
+        return Err(format!(
+            "registry tarball path '{path}' has unexpected extra segments after '/-/'"
+        ));
+    }
+
+    if pkg_name.starts_with('@') {
+        let Some((scope, leaf)) = pkg_name.split_once('/') else {
+            return Err(format!(
+                "scoped package name '{pkg_name}' is malformed for tarball '{path}'"
+            ));
+        };
+        if scope.len() <= 1
+            || leaf.is_empty()
+            || leaf.contains('/')
+            || scope.contains('%')
+            || leaf.contains('%')
+            || scope == "@."
+            || scope == "@.."
+            || leaf == "."
+            || leaf == ".."
+        {
+            return Err(format!(
+                "scoped package name '{pkg_name}' cannot match tarball '{path}'"
+            ));
+        }
+        let expected_file = format!("{leaf}-{pkg_ver}.tgz");
+        if filename != expected_file {
+            return Err(format!(
+                "tarball filename '{filename}' does not match '{pkg_name}@{pkg_ver}' (expected '{expected_file}')"
+            ));
+        }
+        let enc_lower = format!("{scope}%2f{leaf}");
+        let enc_upper = format!("{scope}%2F{leaf}");
+        if !allow_prefix_path {
+            if before_dash == format!("/{scope}/{leaf}")
+                || before_dash == format!("/{enc_lower}")
+                || before_dash == format!("/{enc_upper}")
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "official registry tarball path '{path}' does not match scoped package '{pkg_name}@{pkg_ver}'"
+            ));
+        }
+        let Some(trimmed) = before_dash.strip_prefix('/') else {
+            return Err(format!("registry tarball path '{path}' is malformed"));
+        };
+        let segs: Vec<&str> = trimmed.split('/').collect();
+        let unencoded_ok = segs.len() >= 2
+            && segs[segs.len() - 2] == scope
+            && segs[segs.len() - 1] == leaf
+            && valid_registry_prefix_segments(&segs[..segs.len() - 2]);
+        let encoded_ok = !segs.is_empty()
+            && (segs[segs.len() - 1] == enc_lower || segs[segs.len() - 1] == enc_upper)
+            && valid_registry_prefix_segments(&segs[..segs.len() - 1]);
+        if unencoded_ok || encoded_ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "registry tarball path '{path}' does not match scoped package '{pkg_name}@{pkg_ver}'"
+            ))
+        }
+    } else {
+        if pkg_name.is_empty()
+            || pkg_name.contains('/')
+            || pkg_name.contains('%')
+            || pkg_name == "."
+            || pkg_name == ".."
+        {
+            return Err(format!(
+                "package name '{pkg_name}' cannot match tarball '{path}'"
+            ));
+        }
+        let expected_file = format!("{pkg_name}-{pkg_ver}.tgz");
+        if filename != expected_file {
+            return Err(format!(
+                "tarball filename '{filename}' does not match '{pkg_name}@{pkg_ver}' (expected '{expected_file}')"
+            ));
+        }
+        if !allow_prefix_path {
+            if before_dash == format!("/{pkg_name}") {
+                return Ok(());
+            }
+            return Err(format!(
+                "official registry tarball path '{path}' does not match unscoped package '{pkg_name}@{pkg_ver}'"
+            ));
+        }
+        let Some(trimmed) = before_dash.strip_prefix('/') else {
+            return Err(format!("registry tarball path '{path}' is malformed"));
+        };
+        let segs: Vec<&str> = trimmed.split('/').collect();
+        if segs.is_empty() || segs[segs.len() - 1] != pkg_name {
+            return Err(format!(
+                "registry tarball path '{path}' does not match unscoped package '{pkg_name}@{pkg_ver}'"
+            ));
+        }
+        let prefix = &segs[..segs.len() - 1];
+        if !valid_registry_prefix_segments(prefix) {
+            return Err(format!(
+                "registry tarball path '{path}' contains invalid prefix segments"
+            ));
+        }
+        if let Some(prev) = prefix.last() {
+            let prev_lower = prev.to_ascii_lowercase();
+            if prev.starts_with('@') || prev_lower.starts_with("%40") {
+                return Err(format!(
+                    "registry tarball path '{path}' carries scope '{prev}' for unscoped package '{pkg_name}@{pkg_ver}'"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Detect pnpm/npm lockfile tarball spoofing where a package's resolved tarball URL does not
+/// match the locked `(pkg_name, pkg_ver)`. Official registry hosts enforce exact canonical paths
+/// (`/<name>/-/<name>-<version>.tgz` or `/@<scope>/<name>/-/<name>-<version>.tgz`) with no query
+/// or fragment; non-official hosts reject fragment spoofing and filename/version mismatches.
+pub(crate) fn check_tarball_name_mismatch(
+    pkg_name: &str,
+    pkg_ver: &str,
+    tarball_url: &str,
+    is_official_host: bool,
+) -> Option<String> {
+    if is_official_host {
+        return matches_npm_registry_tarball_layout(pkg_name, pkg_ver, tarball_url, false).err();
+    }
+    if tarball_url.contains('#') {
+        return Some(format!(
+            "tarball URL '{tarball_url}' contains an unexpected fragment component"
+        ));
+    }
     let base_pkg = pkg_name.rsplit('/').next().unwrap_or(pkg_name);
-    let path = tarball_url.split('?').next().unwrap_or(tarball_url);
-    let file = path.rsplit('/').next()?;
+    let clean = tarball_url.split(['?', '#']).next().unwrap_or(tarball_url);
+    let file = clean.rsplit('/').next()?;
     let stem = file
         .strip_suffix(".tgz")
         .or_else(|| file.strip_suffix(".tar.gz"))?;
+    if !pkg_ver.is_empty() && !pkg_ver.contains("://") {
+        let expected = format!("{base_pkg}-{pkg_ver}");
+        if stem != expected {
+            return Some(format!(
+                "tarball filename '{file}' does not match '{pkg_name}@{pkg_ver}'"
+            ));
+        }
+        if !pkg_name.starts_with('@') && clean.contains(&format!("/@{base_pkg}/")) {
+            return Some(format!(
+                "tarball URL '{tarball_url}' uses scoped path for unscoped package '{pkg_name}'"
+            ));
+        }
+        return None;
+    }
     let expected_prefix = format!("{base_pkg}-");
-    if !stem.starts_with(&expected_prefix) {
+    let Some(rest) = stem.strip_prefix(&expected_prefix) else {
+        return Some(format!(
+            "tarball filename '{file}' does not match package '{pkg_name}'"
+        ));
+    };
+    let looks_like_version = rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || rest
+            .strip_prefix('v')
+            .and_then(|r| r.as_bytes().first())
+            .is_some_and(u8::is_ascii_digit);
+    if !looks_like_version {
         Some(format!(
             "tarball filename '{file}' does not match package '{pkg_name}'"
         ))
@@ -830,14 +1126,14 @@ snapshots:
         let sw = root
             .dependencies
             .iter()
-            .find(|e| e.target_name == "string-width")
+            .find(|e| e.target_name.as_ref() == "string-width")
             .expect("alias edge resolved to real package name");
         assert_eq!(sw.target_version.as_deref(), Some("4.2.3"));
         assert!(sw.target_key.is_some());
         let scoped = root
             .dependencies
             .iter()
-            .find(|e| e.target_name == "@real/pkg")
+            .find(|e| e.target_name.as_ref() == "@real/pkg")
             .expect("scoped alias edge");
         assert!(scoped.target_key.is_some());
         let sw_node = g
@@ -849,7 +1145,7 @@ snapshots:
         let wa = sw_node
             .dependencies
             .iter()
-            .find(|e| e.target_name == "wrap-ansi")
+            .find(|e| e.target_name.as_ref() == "wrap-ansi")
             .expect("snapshot alias edge");
         assert_eq!(
             wa.target_key.as_ref().map(|k| k.version.as_str()),

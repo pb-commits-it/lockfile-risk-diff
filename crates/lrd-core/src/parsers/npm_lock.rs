@@ -1,20 +1,29 @@
 use crate::error::LrdError;
 use crate::json_guard::{scan_and_collect_package_lines, MAX_JSON_DEPTH};
 use crate::model::{
-    extract_https_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem,
-    LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
+    extract_https_url_host, extract_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
+    Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
-use crate::parsers::pnpm_lock::check_tarball_name_mismatch;
+use crate::parsers::pnpm_lock::{check_tarball_name_mismatch, OFFICIAL_NPM_HOSTS};
+use crate::parsers::{
+    charge_edge_budget, check_field_len, StringInterner, MAX_NPM_PACKAGE_NAME_BYTES,
+    MAX_PACKAGE_NAME_BYTES, MAX_URL_OR_PATH_BYTES, MAX_VERSION_BYTES,
+};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
-const OFFICIAL_NPM_HOSTS: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com"];
+type NpmEdgeSig = (Arc<str>, Option<Arc<NodeKey>>, DepKind);
 
 /// Maximum number of `"packages"` entries accepted in a single `package-lock.json`.
 pub const MAX_NPM_PACKAGES: usize = 250_000;
+/// Maximum byte length of a single `"packages"` key path in `package-lock.json`.
+pub const MAX_NPM_PATH_BYTES: usize = 4096;
+/// Maximum `/` path segment count in a `"packages"` key path (guards against quadratic climbing).
+pub const MAX_NPM_PATH_SEGMENTS: usize = 64;
 
 /// Individually reported unresolved required dependencies or v2 legacy mismatches per lockfile.
 const MAX_PARSE_WARNINGS: usize = 20;
@@ -174,17 +183,54 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         .unwrap_or_else(|| "v3".to_string());
     let mut graph = LockfileGraph::new(Ecosystem::Npm, format_version);
 
-    // Map each `"packages"` directory path to its canonical `NodeKey`, and symlink paths to their
-    // target directory path inside `"packages"`.
-    let mut path_to_key: HashMap<String, NodeKey> = HashMap::with_capacity(packages.len());
+    // Validate `"packages"` key paths up front (length & `/` segment cap) and index workspace
+    // symlinks so workspace member directories that omit `"name"` inherit their linked package name.
+    let mut workspace_link_names: HashMap<&str, &str> = HashMap::new();
+    for (pkg_path, pkg) in &packages {
+        check_npm_path_bounds(pkg_path)?;
+        if pkg.link {
+            if let Some(ref target) = pkg.resolved {
+                check_field_len(
+                    Ecosystem::Npm,
+                    "resolved URL/path",
+                    target,
+                    MAX_URL_OR_PATH_BYTES,
+                )?;
+                if packages.contains_key(target.as_str()) {
+                    if let Some(linked_name) = extract_node_modules_name(pkg_path) {
+                        workspace_link_names
+                            .entry(target.as_str())
+                            .or_insert(linked_name);
+                    }
+                }
+            }
+        }
+    }
+
+    // Map each `"packages"` directory path to its canonical `Arc<NodeKey>`, and symlink paths to
+    // their target directory path inside `"packages"`.
+    let mut path_to_key: HashMap<String, Arc<NodeKey>> = HashMap::with_capacity(packages.len());
     let mut link_targets: HashMap<String, String> = HashMap::new();
-    let mut recorded_conflicts: HashSet<(NodeKey, String, String)> = HashSet::new();
+    let mut regular_entries: Vec<ParsedNpmEntry<'_>> = Vec::with_capacity(packages.len());
+    let mut hashes_by_name_ver: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
 
     for (pkg_path, pkg) in &packages {
         let line = line_map.get(pkg_path).copied();
         let is_root = pkg_path.is_empty();
         let in_node_modules =
             pkg_path.starts_with("node_modules/") || pkg_path.contains("/node_modules/");
+
+        if let Some(ref r) = pkg.resolved {
+            check_field_len(
+                Ecosystem::Npm,
+                "resolved URL/path",
+                r,
+                MAX_URL_OR_PATH_BYTES,
+            )?;
+        }
+        if let Some(ref integ) = pkg.integrity {
+            check_field_len(Ecosystem::Npm, "integrity", integ, MAX_URL_OR_PATH_BYTES)?;
+        }
 
         // Symlink to an in-lockfile workspace member: follow during dependency resolution
         // without creating a duplicate package node.
@@ -207,13 +253,34 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         if is_root || is_workspace_member {
             let ws_name = pkg
                 .name
-                .clone()
-                .or_else(|| if is_root { raw.name.clone() } else { None })
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    if is_root {
+                        raw.name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    } else {
+                        workspace_link_names
+                            .get(pkg_path.as_str())
+                            .copied()
+                            .map(ToString::to_string)
+                    }
+                })
                 .unwrap_or_else(|| {
                     if is_root {
                         "npm-root".to_string()
                     } else {
-                        pkg_path.clone()
+                        pkg_path
+                            .rsplit('/')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(pkg_path.as_str())
+                            .to_string()
                     }
                 });
             let ws_ver = pkg
@@ -221,16 +288,28 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 .clone()
                 .or_else(|| if is_root { raw.version.clone() } else { None })
                 .unwrap_or_default();
-            let key = NodeKey::new(Ecosystem::Npm, &ws_name, &ws_ver, "workspace");
-            if !graph.roots.contains(&key) {
-                graph.roots.push(key.clone());
+            check_field_len(
+                Ecosystem::Npm,
+                "workspace package name",
+                &ws_name,
+                MAX_PACKAGE_NAME_BYTES,
+            )?;
+            check_field_len(
+                Ecosystem::Npm,
+                "workspace package version",
+                &ws_ver,
+                MAX_VERSION_BYTES,
+            )?;
+            let key = Arc::new(NodeKey::new(Ecosystem::Npm, &ws_name, &ws_ver, "workspace"));
+            if !graph.roots.contains(key.as_ref()) {
+                graph.roots.push((*key).clone());
             }
-            path_to_key.insert(pkg_path.clone(), key.clone());
+            path_to_key.insert(pkg_path.clone(), Arc::clone(&key));
             graph
                 .nodes
-                .entry(key.clone())
+                .entry((*key).clone())
                 .or_insert_with(|| PackageNode {
-                    key,
+                    key: (*key).clone(),
                     raw_name: ws_name,
                     source: PackageSource::Workspace,
                     checksums: BTreeMap::new(),
@@ -249,19 +328,32 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             let canonical_name = pkg
                 .name
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(dir_name)
                 .to_string();
             let version = pkg.version.clone().unwrap_or_default();
+            check_field_len(
+                Ecosystem::Npm,
+                "package name",
+                &canonical_name,
+                MAX_NPM_PACKAGE_NAME_BYTES,
+            )?;
+            check_field_len(
+                Ecosystem::Npm,
+                "package version",
+                &version,
+                MAX_VERSION_BYTES,
+            )?;
             let target_path = pkg.resolved.clone().unwrap_or_else(|| pkg_path.clone());
             let source = PackageSource::Path { path: target_path };
-            let key = NodeKey::new(
+            let key = Arc::new(NodeKey::new(
                 Ecosystem::Npm,
                 &canonical_name,
                 &version,
                 source.canonical_key(),
-            );
-            path_to_key.insert(pkg_path.clone(), key.clone());
+            ));
+            path_to_key.insert(pkg_path.clone(), Arc::clone(&key));
             let flags = LockfileFlags {
                 requires_build: pkg.has_install_script,
                 has_bin: pkg.bin,
@@ -272,9 +364,9 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             };
             graph
                 .nodes
-                .entry(key.clone())
+                .entry((*key).clone())
                 .or_insert_with(|| PackageNode {
-                    key,
+                    key: (*key).clone(),
                     raw_name: canonical_name,
                     source,
                     checksums: BTreeMap::new(),
@@ -307,6 +399,19 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             .unwrap_or(dir_name)
             .to_string();
 
+        check_field_len(
+            Ecosystem::Npm,
+            "package name",
+            &canonical_name,
+            MAX_NPM_PACKAGE_NAME_BYTES,
+        )?;
+        check_field_len(
+            Ecosystem::Npm,
+            "package version",
+            &version,
+            MAX_VERSION_BYTES,
+        )?;
+
         let is_bundled = pkg.in_bundle || pkg.bundled;
         let mut flags = LockfileFlags {
             requires_build: pkg.has_install_script,
@@ -319,6 +424,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
 
         let (source, checksums) = classify_npm_package(
             &canonical_name,
+            &version,
             pkg.resolved.as_deref(),
             pkg.integrity.as_deref(),
             &mut flags,
@@ -336,80 +442,124 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             ));
         }
 
-        let key = NodeKey::new(
-            Ecosystem::Npm,
-            &canonical_name,
-            &version,
-            source.canonical_key(),
-        );
-        path_to_key.insert(pkg_path.clone(), key.clone());
+        if let Some(ck) = checksums.get("tarball") {
+            hashes_by_name_ver
+                .entry((canonical_name.clone(), version.clone()))
+                .or_default()
+                .insert(ck.value.clone());
+        }
 
-        if let Some(existing) = graph.nodes.get_mut(&key) {
-            for (ak, ck) in checksums {
-                if let Some(prev) = existing.checksums.get(&ak) {
-                    if prev.value != ck.value
-                        && recorded_conflicts.insert((key.clone(), ak.clone(), ck.value.clone()))
-                    {
-                        if let Some((_, list)) = existing
-                            .flags
-                            .conflicting_hashes
-                            .iter_mut()
-                            .find(|(k, _)| k == &ak)
-                        {
-                            list.push(ck.value);
-                        } else {
-                            existing
-                                .flags
-                                .conflicting_hashes
-                                .push((ak, vec![prev.value.clone(), ck.value]));
-                        }
-                    }
-                } else {
-                    existing.checksums.insert(ak, ck);
-                }
+        regular_entries.push(ParsedNpmEntry {
+            pkg_path: pkg_path.as_str(),
+            line,
+            canonical_name,
+            version,
+            source,
+            checksums,
+            flags,
+            is_bundled,
+        });
+    }
+
+    // Materialize regular entries: NEVER merge two install paths whose `resolved` URL,
+    // `integrity`, `tarball_name_mismatch`, or bundled-unhashed status differ.
+    let mut base_key_arcs: HashMap<NodeKey, Arc<NodeKey>> = HashMap::new();
+    for mut entry in regular_entries {
+        if let Some(all_hashes) =
+            hashes_by_name_ver.get(&(entry.canonical_name.clone(), entry.version.clone()))
+        {
+            if all_hashes.len() > 1 {
+                entry
+                    .flags
+                    .conflicting_hashes
+                    .push(("tarball".to_string(), all_hashes.iter().cloned().collect()));
             }
-            existing.flags.requires_build |= flags.requires_build;
-            existing.flags.has_bin |= flags.has_bin;
-            existing.flags.dev_only &= flags.dev_only;
-            existing.flags.optional_only &= flags.optional_only;
-            existing.flags.in_bundle &= flags.in_bundle;
-            for u in flags.unhashed_artifacts {
-                if !existing.flags.unhashed_artifacts.contains(&u) {
-                    existing.flags.unhashed_artifacts.push(u);
-                }
-            }
-            if existing.flags.tarball_name_mismatch.is_none() {
-                existing.flags.tarball_name_mismatch = flags.tarball_name_mismatch;
-            }
+        }
+
+        let unhashed_official = matches!(entry.source, PackageSource::OfficialRegistry { .. })
+            && entry.checksums.is_empty()
+            && !(entry.is_bundled && entry.flags.unhashed_artifacts.is_empty());
+
+        let base_source_key = entry.source.canonical_key();
+        let initial_source_key = if entry.flags.tarball_name_mismatch.is_some() {
+            format!("{base_source_key}#mismatch@{}", entry.pkg_path)
+        } else if unhashed_official {
+            format!("official#unhashed@{}", entry.pkg_path)
         } else {
+            base_source_key.clone()
+        };
+
+        let candidate_key = NodeKey::new(
+            Ecosystem::Npm,
+            &entry.canonical_name,
+            &entry.version,
+            &initial_source_key,
+        );
+
+        let can_merge = graph.nodes.get(&candidate_key).is_some_and(|existing| {
+            existing.source == entry.source
+                && existing.checksums == entry.checksums
+                && existing.flags.tarball_name_mismatch == entry.flags.tarball_name_mismatch
+                && existing.flags.in_bundle == entry.flags.in_bundle
+                && existing.flags.unhashed_artifacts == entry.flags.unhashed_artifacts
+        });
+
+        if can_merge {
+            if let Some(existing) = graph.nodes.get_mut(&candidate_key) {
+                existing.flags.requires_build |= entry.flags.requires_build;
+                existing.flags.has_bin |= entry.flags.has_bin;
+                existing.flags.dev_only &= entry.flags.dev_only;
+                existing.flags.optional_only &= entry.flags.optional_only;
+            }
+            let arc = base_key_arcs
+                .entry(candidate_key.clone())
+                .or_insert_with(|| Arc::new(candidate_key))
+                .clone();
+            path_to_key.insert(entry.pkg_path.to_string(), arc);
+        } else {
+            let final_key = if graph.nodes.contains_key(&candidate_key) {
+                NodeKey::new(
+                    Ecosystem::Npm,
+                    &entry.canonical_name,
+                    &entry.version,
+                    format!("{base_source_key}#path:{}", entry.pkg_path),
+                )
+            } else {
+                candidate_key
+            };
+            let key_arc = Arc::new(final_key.clone());
+            base_key_arcs.insert(final_key.clone(), Arc::clone(&key_arc));
+            path_to_key.insert(entry.pkg_path.to_string(), key_arc);
             graph.nodes.insert(
-                key.clone(),
+                final_key.clone(),
                 PackageNode {
-                    key,
-                    raw_name: canonical_name,
-                    source,
-                    checksums,
+                    key: final_key,
+                    raw_name: entry.canonical_name,
+                    source: entry.source,
+                    checksums: entry.checksums,
                     dependencies: Vec::new(),
                     direct: false,
-                    flags,
-                    line,
+                    flags: entry.flags,
+                    line: entry.line,
                 },
             );
         }
     }
 
-    // Resolve dependency edges using Node.js `node_modules` directory-climbing resolution.
+    // Resolve dependency edges using bounded Node.js `node_modules` directory-climbing resolution.
     let roots_set: HashSet<NodeKey> = graph.roots.iter().cloned().collect();
-    let mut direct_targets: Vec<NodeKey> = Vec::new();
-    let mut seen_edges: HashMap<NodeKey, HashSet<(String, Option<NodeKey>, DepKind)>> =
-        HashMap::new();
+    let mut direct_targets: Vec<Arc<NodeKey>> = Vec::new();
+    let mut seen_edges: HashMap<Arc<NodeKey>, HashSet<NpmEdgeSig>> = HashMap::new();
+    let mut interner = StringInterner::default();
+    let mut climb_buf = String::with_capacity(256);
+    let mut total_edges = 0usize;
     let mut unresolved_required = 0usize;
 
     for (owner_path, pkg) in &packages {
         let Some(owner_key) = resolve_path_key(owner_path, &path_to_key, &link_targets) else {
             continue;
         };
-        let owner_is_root = roots_set.contains(&owner_key);
+        let owner_is_root = roots_set.contains(owner_key.as_ref());
 
         let dep_groups: [(&BTreeMap<String, String>, DepKind, bool); 4] = [
             (&pkg.dependencies, DepKind::Normal, true),
@@ -421,6 +571,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         let mut resolved_edges = Vec::new();
         for (deps, kind, default_required) in dep_groups {
             for (dep_name, dep_spec) in deps {
+                check_field_len(
+                    Ecosystem::Npm,
+                    "dependency name",
+                    dep_name,
+                    MAX_NPM_PACKAGE_NAME_BYTES,
+                )?;
                 let is_optional_peer = kind == DepKind::Peer
                     && pkg
                         .peer_dependencies_meta
@@ -428,8 +584,13 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                         .is_some_and(|m| m.optional);
                 let required = default_required && !is_optional_peer;
 
-                let target_key =
-                    resolve_npm_dependency(owner_path, dep_name, &path_to_key, &link_targets);
+                let target_key = resolve_npm_dependency(
+                    owner_path,
+                    dep_name,
+                    &path_to_key,
+                    &link_targets,
+                    &mut climb_buf,
+                );
                 if target_key.is_none() {
                     if !required {
                         continue;
@@ -447,18 +608,19 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 }
                 if owner_is_root {
                     if let Some(ref tk) = target_key {
-                        direct_targets.push(tk.clone());
+                        direct_targets.push(Arc::clone(tk));
                     }
                 }
                 let target_version = target_key
                     .as_ref()
-                    .map(|tk| tk.version.clone())
-                    .filter(|v| !v.is_empty());
+                    .filter(|tk| !tk.version.is_empty())
+                    .map(|tk| interner.intern(&tk.version));
+                let target_name = match target_key.as_ref() {
+                    Some(tk) => interner.intern(&tk.name),
+                    None => interner.intern(dep_name),
+                };
                 resolved_edges.push(DepEdge {
-                    target_name: target_key
-                        .as_ref()
-                        .map(|tk| tk.name.clone())
-                        .unwrap_or_else(|| dep_name.clone()),
+                    target_name,
                     target_version,
                     target_key,
                     kind,
@@ -469,11 +631,16 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             }
         }
 
-        if let Some(node) = graph.nodes.get_mut(&owner_key) {
-            let seen = seen_edges.entry(owner_key.clone()).or_default();
+        if let Some(node) = graph.nodes.get_mut(owner_key.as_ref()) {
+            let seen = seen_edges.entry(Arc::clone(&owner_key)).or_default();
             for edge in resolved_edges {
-                let sig = (edge.target_name.clone(), edge.target_key.clone(), edge.kind);
+                let sig = (
+                    Arc::clone(&edge.target_name),
+                    edge.target_key.as_ref().map(Arc::clone),
+                    edge.kind,
+                );
                 if seen.insert(sig) {
+                    charge_edge_budget(Ecosystem::Npm, &mut total_edges, 1)?;
                     node.dependencies.push(edge);
                 }
             }
@@ -488,7 +655,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     }
 
     for tk in direct_targets {
-        if let Some(node) = graph.nodes.get_mut(&tk) {
+        if let Some(node) = graph.nodes.get_mut(tk.as_ref()) {
             node.direct = true;
         }
     }
@@ -504,7 +671,8 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 0,
                 &mut mismatch_count,
                 &mut graph.parse_warnings,
-            );
+                &mut climb_buf,
+            )?;
             if mismatch_count > MAX_PARSE_WARNINGS {
                 graph.parse_warnings.push(format!(
                     "{} further lockfileVersion 2 legacy 'dependencies' discrepancies omitted",
@@ -517,8 +685,39 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     Ok(graph)
 }
 
+struct ParsedNpmEntry<'a> {
+    pkg_path: &'a str,
+    line: Option<usize>,
+    canonical_name: String,
+    version: String,
+    source: PackageSource,
+    checksums: BTreeMap<String, ArtifactChecksum>,
+    flags: LockfileFlags,
+    is_bundled: bool,
+}
+
+fn check_npm_path_bounds(pkg_path: &str) -> Result<(), LrdError> {
+    check_field_len(
+        Ecosystem::Npm,
+        "packages key path",
+        pkg_path,
+        MAX_NPM_PATH_BYTES,
+    )?;
+    let segments = pkg_path.bytes().filter(|&b| b == b'/').count();
+    if segments > MAX_NPM_PATH_SEGMENTS {
+        return Err(LrdError::Parse {
+            ecosystem: Ecosystem::Npm,
+            message: format!(
+                "packages key path has {segments} '/' segments, exceeding maximum of {MAX_NPM_PATH_SEGMENTS}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn classify_npm_package(
     canonical_name: &str,
+    version: &str,
     resolved: Option<&str>,
     integrity: Option<&str>,
     flags: &mut LockfileFlags,
@@ -590,7 +789,12 @@ fn classify_npm_package(
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"));
 
     if is_https || is_http {
-        if let Some(mismatch) = check_tarball_name_mismatch(canonical_name, url) {
+        let official_host = extract_url_host(url)
+            .as_deref()
+            .is_some_and(|h| OFFICIAL_NPM_HOSTS.contains(&h));
+        if let Some(mismatch) =
+            check_tarball_name_mismatch(canonical_name, version, url, official_host)
+        {
             flags.tarball_name_mismatch = Some(mismatch);
         }
     }
@@ -653,31 +857,37 @@ fn enclosing_parent_has_integrity(
 
 fn resolve_path_key(
     path: &str,
-    path_to_key: &HashMap<String, NodeKey>,
+    path_to_key: &HashMap<String, Arc<NodeKey>>,
     link_targets: &HashMap<String, String>,
-) -> Option<NodeKey> {
+) -> Option<Arc<NodeKey>> {
     if let Some(k) = path_to_key.get(path) {
-        return Some(k.clone());
+        return Some(Arc::clone(k));
     }
     let target = link_targets.get(path)?;
-    path_to_key.get(target).cloned()
+    path_to_key.get(target).map(Arc::clone)
 }
 
-/// Climb directory prefixes from `owner_path` to root `""` to locate `node_modules/<dep_name>`.
+/// Climb directory prefixes from `owner_path` to root `""` to locate `node_modules/<dep_name>`,
+/// reusing one scratch buffer and capping steps at `MAX_NPM_PATH_SEGMENTS + 1`.
 fn resolve_npm_dependency(
     owner_path: &str,
     dep_name: &str,
-    path_to_key: &HashMap<String, NodeKey>,
+    path_to_key: &HashMap<String, Arc<NodeKey>>,
     link_targets: &HashMap<String, String>,
-) -> Option<NodeKey> {
+    buf: &mut String,
+) -> Option<Arc<NodeKey>> {
     let mut cur: &str = owner_path;
-    loop {
-        let candidate = if cur.is_empty() {
-            format!("node_modules/{dep_name}")
+    for _ in 0..=MAX_NPM_PATH_SEGMENTS {
+        buf.clear();
+        if cur.is_empty() {
+            buf.push_str("node_modules/");
+            buf.push_str(dep_name);
         } else {
-            format!("{cur}/node_modules/{dep_name}")
-        };
-        if let Some(k) = resolve_path_key(&candidate, path_to_key, link_targets) {
+            buf.push_str(cur);
+            buf.push_str("/node_modules/");
+            buf.push_str(dep_name);
+        }
+        if let Some(k) = resolve_path_key(buf.as_str(), path_to_key, link_targets) {
             return Some(k);
         }
         if cur.is_empty() {
@@ -688,6 +898,7 @@ fn resolve_npm_dependency(
             None => "",
         };
     }
+    None
 }
 
 fn crosscheck_v2_legacy_deps(
@@ -697,17 +908,24 @@ fn crosscheck_v2_legacy_deps(
     depth: usize,
     mismatch_count: &mut usize,
     warnings: &mut Vec<String>,
-) {
+    buf: &mut String,
+) -> Result<(), LrdError> {
     if depth >= MAX_JSON_DEPTH {
-        return;
+        return Ok(());
     }
     for (dep_name, dep) in legacy {
+        check_field_len(
+            Ecosystem::Npm,
+            "legacy dependency name",
+            dep_name,
+            MAX_NPM_PACKAGE_NAME_BYTES,
+        )?;
         let exact_path = if parent_path.is_empty() {
             format!("node_modules/{dep_name}")
         } else {
             format!("{parent_path}/node_modules/{dep_name}")
         };
-        let found = find_package_entry(&exact_path, dep_name, parent_path, packages);
+        let found = find_package_entry(&exact_path, dep_name, parent_path, packages, buf);
         match found {
             None => {
                 *mismatch_count += 1;
@@ -756,11 +974,13 @@ fn crosscheck_v2_legacy_deps(
                         depth + 1,
                         mismatch_count,
                         warnings,
-                    );
+                        buf,
+                    )?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn find_package_entry<'a>(
@@ -768,18 +988,23 @@ fn find_package_entry<'a>(
     dep_name: &str,
     parent_path: &str,
     packages: &'a BTreeMap<String, RawNpmPackage>,
+    buf: &mut String,
 ) -> Option<(&'a str, &'a RawNpmPackage)> {
     if let Some((k, v)) = packages.get_key_value(exact_path) {
         return Some((k.as_str(), v));
     }
     let mut cur = parent_path;
-    loop {
-        let candidate = if cur.is_empty() {
-            format!("node_modules/{dep_name}")
+    for _ in 0..=MAX_NPM_PATH_SEGMENTS {
+        buf.clear();
+        if cur.is_empty() {
+            buf.push_str("node_modules/");
+            buf.push_str(dep_name);
         } else {
-            format!("{cur}/node_modules/{dep_name}")
-        };
-        if let Some((k, v)) = packages.get_key_value(&candidate) {
+            buf.push_str(cur);
+            buf.push_str("/node_modules/");
+            buf.push_str(dep_name);
+        }
+        if let Some((k, v)) = packages.get_key_value(buf.as_str()) {
             return Some((k.as_str(), v));
         }
         if cur.is_empty() {
@@ -790,6 +1015,7 @@ fn find_package_entry<'a>(
             None => "",
         };
     }
+    None
 }
 
 #[cfg(test)]
@@ -853,7 +1079,7 @@ mod tests {
         let kinds: HashMap<&str, DepKind> = root
             .dependencies
             .iter()
-            .map(|e| (e.target_name.as_str(), e.kind))
+            .map(|e| (e.target_name.as_ref(), e.kind))
             .collect();
         assert_eq!(kinds.get("express"), Some(&DepKind::Normal));
         assert_eq!(kinds.get("vitest"), Some(&DepKind::Dev));

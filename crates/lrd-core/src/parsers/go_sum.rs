@@ -3,8 +3,10 @@ use crate::model::{
     ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, GoReplace, GoRequirement,
     LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
+use crate::parsers::{check_field_len, StringInterner, MAX_PACKAGE_NAME_BYTES, MAX_VERSION_BYTES};
 use crate::version::is_go_pseudo_version;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Companion `go.mod` metadata enriching `go.sum` with root module, direct edges, and `replace` overrides.
 #[derive(Debug, Clone, Default)]
@@ -268,7 +270,20 @@ pub fn parse(content: &str, go_mod: Option<&GoModContext>) -> Result<LockfileGra
     }
 
     let mut root_edges = Vec::new();
+    let mut interner = StringInterner::default();
     for ((module, version), acc) in entries {
+        check_field_len(
+            Ecosystem::GoSum,
+            "module path",
+            &module,
+            MAX_PACKAGE_NAME_BYTES,
+        )?;
+        check_field_len(
+            Ecosystem::GoSum,
+            "module version",
+            &version,
+            MAX_VERSION_BYTES,
+        )?;
         // In a tidy go.sum a module replace records hashes under the *replacement* path
         // (`B vB`), so the replaced marker belongs on those nodes. Local path replaces add no
         // go.sum lines; they are surfaced from the go.mod replace diff instead.
@@ -346,13 +361,18 @@ pub fn parse(content: &str, go_mod: Option<&GoModContext>) -> Result<LockfileGra
                 ctx.direct_requires.contains(&module)
                     || replaced_by.is_some_and(|r| ctx.direct_requires.contains(&r.old_path))
             });
-        let key = NodeKey::new(Ecosystem::GoSum, &module, &version, source.canonical_key());
+        let key = Arc::new(NodeKey::new(
+            Ecosystem::GoSum,
+            &module,
+            &version,
+            source.canonical_key(),
+        ));
 
         if is_direct {
             root_edges.push(DepEdge {
-                target_name: module.clone(),
-                target_version: Some(version.clone()),
-                target_key: Some(key.clone()),
+                target_name: interner.intern(&module),
+                target_version: Some(interner.intern(&version)),
+                target_key: Some(Arc::clone(&key)),
                 kind: DepKind::Normal,
                 marker: None,
                 owner_instance: None,
@@ -361,9 +381,9 @@ pub fn parse(content: &str, go_mod: Option<&GoModContext>) -> Result<LockfileGra
         }
 
         graph.nodes.insert(
-            key.clone(),
+            (*key).clone(),
             PackageNode {
-                key,
+                key: (*key).clone(),
                 raw_name: module,
                 source,
                 checksums,
@@ -472,7 +492,7 @@ example.com/b/dep v0.3.0/go.mod h1:DEPMOD=
         let targets: Vec<_> = root
             .dependencies
             .iter()
-            .map(|e| e.target_version.clone().unwrap_or_default())
+            .map(|e| e.target_version.as_deref().unwrap_or_default().to_string())
             .collect();
         assert_eq!(targets, vec!["v1.2.0".to_string()]);
     }

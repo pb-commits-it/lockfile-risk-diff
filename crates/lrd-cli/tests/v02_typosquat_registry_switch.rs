@@ -242,3 +242,661 @@ fn cli_flags_majority_maintainer_takeover_scp_owner_shift_and_unparseable_repo()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_preserves_critical_severity_for_plaintext_http_tarballs_and_mismatches() {
+    let dir = temp_dir("http-critical");
+
+    let npm_base_empty = r#"{"lockfileVersion": 3, "packages": {"": {"name": "app"}}}"#;
+    let npm_with = |ver: &str, url: &str| {
+        format!(
+            r#"{{
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{"name": "app", "dependencies": {{"lodash": "{ver}"}}}},
+    "node_modules/lodash": {{
+      "version": "{ver}",
+      "resolved": "{url}",
+      "integrity": "sha512-aaa"
+    }}
+  }}
+}}"#
+        )
+    };
+    let pnpm_base_empty = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\npackages: {}\nsnapshots: {}\n";
+    let pnpm_with = |ver: &str, url: &str| {
+        format!(
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: {ver}\n        version: {ver}\npackages:\n  lodash@{ver}:\n    resolution: {{integrity: sha512-aaa, tarball: '{url}'}}\nsnapshots:\n  lodash@{ver}: {{}}\n"
+        )
+    };
+
+    let npm_https_base = npm_with(
+        "4.17.20",
+        "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",
+    );
+    let pnpm_https_base = pnpm_with(
+        "4.17.20",
+        "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",
+    );
+
+    let critical_cases: &[(&str, &str, String, String)] = &[
+        // Newly added untrusted http:// tarball (npm & pnpm).
+        (
+            "npm-new-untrusted-http",
+            "package-lock.json",
+            npm_base_empty.to_string(),
+            npm_with("4.17.21", "http://evil.example/lodash-4.17.21.tgz"),
+        ),
+        (
+            "pnpm-new-untrusted-http",
+            "pnpm-lock.yaml",
+            pnpm_base_empty.to_string(),
+            pnpm_with("4.17.21", "http://evil.example/lodash-4.17.21.tgz"),
+        ),
+        // Bumped HTTPS -> HTTP onto untrusted tarball (npm & pnpm).
+        (
+            "npm-bump-untrusted-http",
+            "package-lock.json",
+            npm_https_base.clone(),
+            npm_with("4.17.21", "http://evil.example/lodash-4.17.21.tgz"),
+        ),
+        (
+            "pnpm-bump-untrusted-http",
+            "pnpm-lock.yaml",
+            pnpm_https_base.clone(),
+            pnpm_with("4.17.21", "http://evil.example/lodash-4.17.21.tgz"),
+        ),
+        // Name-mismatched http:// tarball on official host, new & bumped (npm & pnpm).
+        (
+            "npm-new-mismatch-http",
+            "package-lock.json",
+            npm_base_empty.to_string(),
+            npm_with(
+                "4.17.21",
+                "http://registry.npmjs.org/attacker-pkg/-/attacker-pkg-1.0.0.tgz",
+            ),
+        ),
+        (
+            "pnpm-new-mismatch-http",
+            "pnpm-lock.yaml",
+            pnpm_base_empty.to_string(),
+            pnpm_with(
+                "4.17.21",
+                "http://registry.npmjs.org/attacker-pkg/-/attacker-pkg-1.0.0.tgz",
+            ),
+        ),
+        (
+            "npm-bump-mismatch-http",
+            "package-lock.json",
+            npm_https_base,
+            npm_with(
+                "4.17.21",
+                "http://registry.npmjs.org/attacker-pkg/-/attacker-pkg-1.0.0.tgz",
+            ),
+        ),
+        (
+            "pnpm-bump-mismatch-http",
+            "pnpm-lock.yaml",
+            pnpm_https_base,
+            pnpm_with(
+                "4.17.21",
+                "http://registry.npmjs.org/attacker-pkg/-/attacker-pkg-1.0.0.tgz",
+            ),
+        ),
+    ];
+
+    for (label, filename, base_txt, head_txt) in critical_cases {
+        let old = dir.join(format!("old-{label}-{filename}"));
+        let new = dir.join(format!("new-{label}-{filename}"));
+        fs::write(&old, base_txt).unwrap();
+        fs::write(&new, head_txt).unwrap();
+
+        let out = bin()
+            .args([
+                "diff",
+                old.to_str().unwrap(),
+                new.to_str().unwrap(),
+                "--as-of",
+                FIXED_AS_OF,
+                "--fail-on",
+                "critical",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run critical http diff");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: expected exit 1 under --fail-on critical, stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        assert!(
+            v["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rule_id"] == "LRD-002" && f["severity"] == "critical"),
+            "{label}: expected Critical LRD-002, got {v}"
+        );
+    }
+
+    // Control: canonical official-host plaintext http:// stays High (exit 0 on --fail-on critical,
+    // exit 1 on --fail-on high).
+    let ctrl_old = dir.join("ctrl-old-package-lock.json");
+    let ctrl_new = dir.join("ctrl-new-package-lock.json");
+    fs::write(&ctrl_old, npm_base_empty).unwrap();
+    fs::write(
+        &ctrl_new,
+        npm_with(
+            "4.17.21",
+            "http://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+        ),
+    )
+    .unwrap();
+    let ctrl_crit = bin()
+        .args([
+            "diff",
+            ctrl_old.to_str().unwrap(),
+            ctrl_new.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run control critical");
+    assert_eq!(ctrl_crit.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&ctrl_crit.stdout).expect("valid json");
+    assert!(v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "LRD-002" && f["severity"] == "high"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_rejects_official_host_tarball_scope_fragment_prefix_and_version_bypasses() {
+    let dir = temp_dir("tarball-path-strict");
+
+    let npm_empty = r#"{"lockfileVersion": 3, "packages": {"": {"name": "app"}}}"#;
+    let pnpm_empty = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\npackages: {}\nsnapshots: {}\n";
+
+    let bypass_urls = [
+        (
+            "scope-smuggle",
+            "https://registry.npmjs.org/@attacker/lodash/-/lodash-4.17.21.tgz",
+        ),
+        (
+            "fragment-spoof",
+            "https://registry.npmjs.org/attacker-pkg/-/attacker-pkg-1.0.0.tgz#/lodash-4.17.21.tgz",
+        ),
+        (
+            "prefix-spoof",
+            "https://registry.npmjs.org/lodash-es/-/lodash-es-4.17.21.tgz",
+        ),
+        (
+            "version-mismatch",
+            "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",
+        ),
+    ];
+
+    for (label, url) in bypass_urls {
+        let npm_old = dir.join(format!("old-npm-{label}-package-lock.json"));
+        let npm_new = dir.join(format!("new-npm-{label}-package-lock.json"));
+        fs::write(&npm_old, npm_empty).unwrap();
+        fs::write(
+            &npm_new,
+            format!(
+                r#"{{
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{"name": "app", "dependencies": {{"lodash": "4.17.21"}}}},
+    "node_modules/lodash": {{
+      "version": "4.17.21",
+      "resolved": "{url}",
+      "integrity": "sha512-aaa"
+    }}
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+
+        let out = bin()
+            .args([
+                "diff",
+                npm_old.to_str().unwrap(),
+                npm_new.to_str().unwrap(),
+                "--as-of",
+                FIXED_AS_OF,
+                "--fail-on",
+                "critical",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run npm bypass diff");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "npm {label} must fail --fail-on critical: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        assert!(
+            v["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rule_id"] == "LRD-002" && f["severity"] == "critical"),
+            "npm {label}: expected Critical LRD-002, got {v}"
+        );
+
+        let pnpm_old = dir.join(format!("old-pnpm-{label}-pnpm-lock.yaml"));
+        let pnpm_new = dir.join(format!("new-pnpm-{label}-pnpm-lock.yaml"));
+        fs::write(&pnpm_old, pnpm_empty).unwrap();
+        fs::write(
+            &pnpm_new,
+            format!(
+                "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: 4.17.21\n        version: 4.17.21\npackages:\n  lodash@4.17.21:\n    resolution: {{integrity: sha512-aaa, tarball: '{url}'}}\nsnapshots:\n  lodash@4.17.21: {{}}\n"
+            ),
+        )
+        .unwrap();
+
+        let out = bin()
+            .args([
+                "diff",
+                pnpm_old.to_str().unwrap(),
+                pnpm_new.to_str().unwrap(),
+                "--as-of",
+                FIXED_AS_OF,
+                "--fail-on",
+                "critical",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run pnpm bypass diff");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "pnpm {label} must fail --fail-on critical: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        assert!(
+            v["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rule_id"] == "LRD-002" && f["severity"] == "critical"),
+            "pnpm {label}: expected Critical LRD-002, got {v}"
+        );
+    }
+
+    // Control: canonical percent-encoded scoped slash on registry.npmjs.org passes cleanly.
+    let ok_old = dir.join("old-ok-package-lock.json");
+    let ok_new = dir.join("new-ok-package-lock.json");
+    fs::write(&ok_old, npm_empty).unwrap();
+    fs::write(
+        &ok_new,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"@babel/core": "7.24.0"}},
+    "node_modules/@babel/core": {
+      "version": "7.24.0",
+      "resolved": "https://registry.npmjs.org/@babel%2fcore/-/core-7.24.0.tgz",
+      "integrity": "sha512-aaa"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let ok_out = bin()
+        .args([
+            "diff",
+            ok_old.to_str().unwrap(),
+            ok_new.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run canonical scoped npm diff");
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok_out.stdout)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_flags_dependency_confusion_when_workspace_or_private_copy_remains_in_head() {
+    let dir = temp_dir("dep-confusion-retained");
+
+    // 1. npm workspace: `packages/corp-ui` remains in head while `node_modules/corp-ui` switches
+    //    from workspace symlink to `corp-ui@99.0.0` from `registry.npmjs.org`.
+    let npm_old = dir.join("old-package-lock.json");
+    let npm_new = dir.join("new-package-lock.json");
+    fs::write(
+        &npm_old,
+        r#"{
+  "name": "monorepo",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "monorepo",
+      "version": "1.0.0",
+      "dependencies": { "corp-ui": "^1.0.0" }
+    },
+    "packages/corp-ui": {
+      "version": "1.0.0"
+    },
+    "node_modules/corp-ui": {
+      "resolved": "packages/corp-ui",
+      "link": true
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        &npm_new,
+        r#"{
+  "name": "monorepo",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "monorepo",
+      "version": "1.0.0",
+      "dependencies": { "corp-ui": "^1.0.0" }
+    },
+    "packages/corp-ui": {
+      "version": "1.0.0"
+    },
+    "node_modules/corp-ui": {
+      "version": "99.0.0",
+      "resolved": "https://registry.npmjs.org/corp-ui/-/corp-ui-99.0.0.tgz",
+      "integrity": "sha512-evil99"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let npm_out = bin()
+        .args([
+            "diff",
+            npm_old.to_str().unwrap(),
+            npm_new.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run npm workspace dep-confusion diff");
+    assert_eq!(
+        npm_out.status.code(),
+        Some(1),
+        "npm workspace confusion must fail: {}",
+        String::from_utf8_lossy(&npm_out.stdout)
+    );
+    let nv: Value = serde_json::from_slice(&npm_out.stdout).expect("valid npm json");
+    assert!(
+        nv["findings"].as_array().unwrap().iter().any(|f| {
+            f["package_name"] == "corp-ui"
+                && f["rule_id"] == "LRD-002"
+                && matches!(f["severity"].as_str(), Some("high" | "critical"))
+        }),
+        "expected High/Critical LRD-002 for retained npm workspace confusion: {nv}"
+    );
+
+    // 2. Cargo internal crate: `corp-auth 1.0.0` from custom registry remains in head while
+    //    `corp-auth 99.0.0` from crates.io is added alongside it.
+    let cargo_old = dir.join("old-Cargo.lock");
+    let cargo_new = dir.join("new-Cargo.lock");
+    let pol = dir.join("policy.toml");
+    fs::write(&pol, "trusted_registries = [\"cargo.internal.example\"]\n").unwrap();
+    fs::write(
+        &cargo_old,
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"corp-auth 1.0.0\"]\n\n[[package]]\nname = \"corp-auth\"\nversion = \"1.0.0\"\nsource = \"sparse+https://cargo.internal.example/index/\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &cargo_new,
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"corp-auth 1.0.0\", \"corp-auth 99.0.0\"]\n\n[[package]]\nname = \"corp-auth\"\nversion = \"1.0.0\"\nsource = \"sparse+https://cargo.internal.example/index/\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n\n[[package]]\nname = \"corp-auth\"\nversion = \"99.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n",
+    )
+    .unwrap();
+
+    let cargo_out = bin()
+        .args([
+            "diff",
+            cargo_old.to_str().unwrap(),
+            cargo_new.to_str().unwrap(),
+            "--policy",
+            pol.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run cargo coexisting dep-confusion diff");
+    assert_eq!(
+        cargo_out.status.code(),
+        Some(1),
+        "cargo coexisting confusion must fail: {}",
+        String::from_utf8_lossy(&cargo_out.stdout)
+    );
+    let cv: Value = serde_json::from_slice(&cargo_out.stdout).expect("valid cargo json");
+    assert!(
+        cv["findings"].as_array().unwrap().iter().any(|f| {
+            f["package_name"] == "corp-auth"
+                && f["package_version"] == "99.0.0"
+                && f["rule_id"] == "LRD-002"
+                && f["severity"] == "high"
+        }),
+        "expected High LRD-002 for coexisting Cargo custom+crates.io confusion: {cv}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_trusted_registries_supports_https_npm_mirrors_and_rejects_mismatches_or_http() {
+    let dir = temp_dir("trusted-npm-mirror");
+    let pol = dir.join("policy.toml");
+    fs::write(&pol, "trusted_registries = [\"npm.internal.example\"]\n").unwrap();
+
+    let npm_old = dir.join("old-package-lock.json");
+    let npm_ok = dir.join("ok-package-lock.json");
+    let npm_bad_path = dir.join("bad-path-package-lock.json");
+    let npm_http = dir.join("http-package-lock.json");
+    let npm_no_hash = dir.join("no-hash-package-lock.json");
+
+    fs::write(
+        &npm_old,
+        r#"{"lockfileVersion": 3, "packages": {"": {"name": "app"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &npm_ok,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"corp-lib": "1.0.0", "@corp/ui": "2.0.0"}},
+    "node_modules/corp-lib": {
+      "version": "1.0.0",
+      "resolved": "https://npm.internal.example/corp-lib/-/corp-lib-1.0.0.tgz",
+      "integrity": "sha512-aaa"
+    },
+    "node_modules/@corp/ui": {
+      "version": "2.0.0",
+      "resolved": "https://npm.internal.example/artifactory/api/npm/npm-virtual/@corp/ui/-/ui-2.0.0.tgz",
+      "integrity": "sha512-bbb"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let ok = bin()
+        .args([
+            "diff",
+            npm_old.to_str().unwrap(),
+            npm_ok.to_str().unwrap(),
+            "--policy",
+            pol.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run trusted npm mirror diff");
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "trusted HTTPS npm mirror with canonical paths must pass: {}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    let ok_v: Value = serde_json::from_slice(&ok.stdout).expect("valid json");
+    assert!(
+        !ok_v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "LRD-002"),
+        "unexpected LRD-002 on trusted HTTPS npm mirror: {ok_v}"
+    );
+
+    // Scoped path smuggling on a trusted mirror must remain Critical LRD-002.
+    fs::write(
+        &npm_bad_path,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"corp-lib": "1.0.0"}},
+    "node_modules/corp-lib": {
+      "version": "1.0.0",
+      "resolved": "https://npm.internal.example/@attacker/corp-lib/-/corp-lib-1.0.0.tgz",
+      "integrity": "sha512-aaa"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let bad = bin()
+        .args([
+            "diff",
+            npm_old.to_str().unwrap(),
+            npm_bad_path.to_str().unwrap(),
+            "--policy",
+            pol.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run bad-path trusted mirror diff");
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_v: Value = serde_json::from_slice(&bad.stdout).expect("valid json");
+    assert!(bad_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "LRD-002" && f["severity"] == "critical"));
+
+    // Plaintext http:// on a trusted mirror must fail as High LRD-002.
+    fs::write(
+        &npm_http,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"corp-lib": "1.0.0"}},
+    "node_modules/corp-lib": {
+      "version": "1.0.0",
+      "resolved": "http://npm.internal.example/corp-lib/-/corp-lib-1.0.0.tgz",
+      "integrity": "sha512-aaa"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let http_out = bin()
+        .args([
+            "diff",
+            npm_old.to_str().unwrap(),
+            npm_http.to_str().unwrap(),
+            "--policy",
+            pol.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run http trusted mirror diff");
+    assert_eq!(http_out.status.code(), Some(1));
+    let http_v: Value = serde_json::from_slice(&http_out.stdout).expect("valid json");
+    assert!(http_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "LRD-002" && f["severity"] == "high"));
+
+    // Missing integrity on a trusted mirror must still raise Medium LRD-012.
+    fs::write(
+        &npm_no_hash,
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "dependencies": {"corp-lib": "1.0.0"}},
+    "node_modules/corp-lib": {
+      "version": "1.0.0",
+      "resolved": "https://npm.internal.example/corp-lib/-/corp-lib-1.0.0.tgz"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let nh_out = bin()
+        .args([
+            "diff",
+            npm_old.to_str().unwrap(),
+            npm_no_hash.to_str().unwrap(),
+            "--policy",
+            pol.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run unhashed trusted mirror diff");
+    let nh_v: Value = serde_json::from_slice(&nh_out.stdout).expect("valid json");
+    assert!(nh_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "LRD-012"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

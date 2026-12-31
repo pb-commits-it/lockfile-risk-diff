@@ -402,3 +402,224 @@ fn registry_family_evidence_bundle_shares_keys_across_formats_and_rejects_confli
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn npm_nested_duplicate_package_with_attacker_tarball_and_missing_integrity_is_critical() {
+    let dir = temp_dir("npm-nested-dup");
+    let old = dir.join("old-package-lock.json");
+    let new_x = dir.join("new-x-package-lock.json");
+    let new_a = dir.join("new-a-package-lock.json");
+    let new_conflict = dir.join("new-conflict-package-lock.json");
+
+    let base_json = r#"{
+  "name": "web-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "web-app",
+      "version": "1.0.0",
+      "dependencies": { "lodash": "4.17.21", "x-util": "1.0.0" }
+    },
+    "node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+      "integrity": "sha512-real-lodash-hash"
+    },
+    "node_modules/x-util": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/x-util/-/x-util-1.0.0.tgz",
+      "integrity": "sha512-xutil"
+    }
+  }
+}"#;
+    fs::write(&old, base_json).unwrap();
+
+    // Nested `node_modules/x-util/node_modules/lodash` points at an attacker tarball with missing
+    // integrity while clean `node_modules/lodash` stays intact.
+    fs::write(
+        &new_x,
+        r#"{
+  "name": "web-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "web-app",
+      "version": "1.0.0",
+      "dependencies": { "lodash": "4.17.21", "x-util": "1.0.0" }
+    },
+    "node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+      "integrity": "sha512-real-lodash-hash"
+    },
+    "node_modules/x-util": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/x-util/-/x-util-1.0.0.tgz",
+      "integrity": "sha512-xutil",
+      "dependencies": { "lodash": "4.17.21" }
+    },
+    "node_modules/x-util/node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/attacker-pkg/-/attacker-pkg-1.0.0.tgz"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let out = bin()
+        .args([
+            "diff",
+            old.to_str().unwrap(),
+            new_x.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run nested npm diff");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "nested attacker tarball must fail --fail-on critical: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    let findings = v["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["package_name"] == "lodash"
+                && f["rule_id"] == "LRD-002"
+                && f["severity"] == "critical"
+        }),
+        "expected Critical LRD-002 on nested attacker lodash: {v}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["package_name"] == "lodash" && f["rule_id"] == "LRD-012"),
+        "expected LRD-012 for missing integrity on nested non-bundled lodash: {v}"
+    );
+
+    // Order-independence check: nested path sorting lexicographically BEFORE `node_modules/lodash`.
+    fs::write(
+        &new_a,
+        r#"{
+  "name": "web-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "web-app",
+      "version": "1.0.0",
+      "dependencies": { "lodash": "4.17.21", "a-util": "1.0.0" }
+    },
+    "node_modules/a-util": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/a-util/-/a-util-1.0.0.tgz",
+      "integrity": "sha512-autil",
+      "dependencies": { "lodash": "4.17.21" }
+    },
+    "node_modules/a-util/node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/attacker-pkg/-/attacker-pkg-1.0.0.tgz"
+    },
+    "node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+      "integrity": "sha512-real-lodash-hash"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let out_a = bin()
+        .args([
+            "diff",
+            old.to_str().unwrap(),
+            new_a.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run sort-before nested npm diff");
+    assert_eq!(out_a.status.code(), Some(1));
+    let va: Value = serde_json::from_slice(&out_a.stdout).expect("valid json");
+    assert!(va["findings"].as_array().unwrap().iter().any(|f| {
+        f["package_name"] == "lodash" && f["rule_id"] == "LRD-002" && f["severity"] == "critical"
+    }));
+    assert!(va["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["package_name"] == "lodash" && f["rule_id"] == "LRD-012"));
+
+    // Conflicting integrity across two install paths for the same name@version fires Critical LRD-001.
+    fs::write(
+        &new_conflict,
+        r#"{
+  "name": "web-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "web-app",
+      "version": "1.0.0",
+      "dependencies": { "lodash": "4.17.21", "x-util": "1.0.0" }
+    },
+    "node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+      "integrity": "sha512-real-lodash-hash"
+    },
+    "node_modules/x-util": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/x-util/-/x-util-1.0.0.tgz",
+      "integrity": "sha512-xutil",
+      "dependencies": { "lodash": "4.17.21" }
+    },
+    "node_modules/x-util/node_modules/lodash": {
+      "version": "4.17.21",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+      "integrity": "sha512-evil-swapped-hash"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let out_c = bin()
+        .args([
+            "diff",
+            old.to_str().unwrap(),
+            new_conflict.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run conflicting nested npm diff");
+    assert_eq!(out_c.status.code(), Some(1));
+    let vc: Value = serde_json::from_slice(&out_c.stdout).expect("valid json");
+    assert!(
+        vc["findings"].as_array().unwrap().iter().any(|f| {
+            f["package_name"] == "lodash"
+                && f["rule_id"] == "LRD-001"
+                && f["severity"] == "critical"
+        }),
+        "expected Critical LRD-001 for conflicting nested integrity: {vc}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

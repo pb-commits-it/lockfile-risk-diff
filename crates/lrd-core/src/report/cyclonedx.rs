@@ -52,10 +52,11 @@ pub fn render_cyclonedx(reports: &[AuditReport]) -> Result<String, String> {
         serial_hasher.update(&tuple_bytes);
         serial_hasher.update(b"\n");
 
+        let sbom_name = delta.sbom_name();
         if delta.change == DeltaChangeKind::Removed {
             removed_notes.push(format!(
                 "removed: {}:{}@{} ({})",
-                delta.lockfile_path, delta.name, delta.version, delta.registry_family
+                delta.lockfile_path, sbom_name, delta.version, delta.registry_family
             ));
             continue;
         }
@@ -64,7 +65,7 @@ pub fn render_cyclonedx(reports: &[AuditReport]) -> Result<String, String> {
         if !seen_refs.insert(bom_ref.clone()) {
             return Err(format!(
                 "CycloneDX bom-ref collision detected for '{}@{}' ({bom_ref})",
-                delta.name, delta.version
+                sbom_name, delta.version
             ));
         }
         emitted_refs.insert(bom_ref.clone());
@@ -75,6 +76,15 @@ pub fn render_cyclonedx(reports: &[AuditReport]) -> Result<String, String> {
                 delta.version.as_str(),
             ))
             .or_insert_with(|| bom_ref.clone());
+        if sbom_name != delta.name.as_str() {
+            ref_by_pkg
+                .entry((
+                    delta.lockfile_path.as_str(),
+                    sbom_name,
+                    delta.version.as_str(),
+                ))
+                .or_insert_with(|| bom_ref.clone());
+        }
 
         let (hashes, go_h1_props) = map_cyclonedx_hashes(&delta.checksums);
         let mut properties: Vec<Value> = vec![
@@ -102,12 +112,11 @@ pub fn render_cyclonedx(reports: &[AuditReport]) -> Result<String, String> {
         let mut comp = json!({
             "type": "library",
             "bom-ref": bom_ref,
-            "name": delta.name,
+            "name": sbom_name,
             "version": delta.version,
             "properties": properties,
         });
-        if let Some(purl) = build_purl(delta.ecosystem, &delta.name, &delta.version, &delta.source)
-        {
+        if let Some(purl) = build_purl(delta.ecosystem, sbom_name, &delta.version, &delta.source) {
             comp["purl"] = json!(purl);
         }
         if !hashes.is_empty() {
@@ -160,8 +169,11 @@ pub fn render_cyclonedx(reports: &[AuditReport]) -> Result<String, String> {
         }
     }
 
+    // Emit only observed delta dependency edges (omit empty `dependsOn: []` so a delta SBOM
+    // never falsely claims unchanged/unlisted dependencies do not exist).
     let dependencies: Vec<Value> = dep_edges
         .into_iter()
+        .filter(|(_, targets)| !targets.is_empty())
         .map(|(bom_ref, targets)| {
             let deps: Vec<String> = targets.into_iter().collect();
             json!({
@@ -214,6 +226,13 @@ pub fn render_cyclonedx(reports: &[AuditReport]) -> Result<String, String> {
         "components": components,
         "dependencies": dependencies,
     });
+    if !emitted_refs.is_empty() {
+        let assemblies: Vec<String> = emitted_refs.iter().cloned().collect();
+        doc["compositions"] = json!([{
+            "aggregate": "incomplete",
+            "assemblies": assemblies,
+        }]);
+    }
     if !annotations.is_empty() {
         doc["annotations"] = json!(annotations);
     }
@@ -273,6 +292,20 @@ pub fn validate_cyclonedx_referential_integrity(doc: &Value) -> Result<(), Strin
                         .ok_or_else(|| "dependsOn entry is not a string".to_string())?;
                     if !refs.contains(tr) {
                         return Err(format!("dangling dependsOn target '{tr}'"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(comps) = doc.get("compositions").and_then(Value::as_array) {
+        for comp in comps {
+            if let Some(assemblies) = comp.get("assemblies").and_then(Value::as_array) {
+                for a in assemblies {
+                    let ar = a
+                        .as_str()
+                        .ok_or_else(|| "composition assembly is not a string".to_string())?;
+                    if !refs.contains(ar) {
+                        return Err(format!("dangling composition assembly ref '{ar}'"));
                     }
                 }
             }
@@ -344,22 +377,30 @@ fn map_cyclonedx_hashes(checksums: &[ArtifactChecksum]) -> (Vec<Value>, Vec<Stri
         match ck.kind {
             ChecksumKind::Sha256Hex => {
                 let hex_val = ck.value.to_ascii_lowercase();
-                if seen.insert(("SHA-256".to_string(), hex_val.clone())) {
+                if hex_val.len() == 64
+                    && hex_val.bytes().all(|b| b.is_ascii_hexdigit())
+                    && seen.insert(("SHA-256".to_string(), hex_val.clone()))
+                {
                     hashes.push(json!({ "alg": "SHA-256", "content": hex_val }));
                 }
             }
             ChecksumKind::Sha1Hex => {
                 let hex_val = ck.value.to_ascii_lowercase();
-                if seen.insert(("SHA-1".to_string(), hex_val.clone())) {
+                if hex_val.len() == 40
+                    && hex_val.bytes().all(|b| b.is_ascii_hexdigit())
+                    && seen.insert(("SHA-1".to_string(), hex_val.clone()))
+                {
                     hashes.push(json!({ "alg": "SHA-1", "content": hex_val }));
                 }
             }
             ChecksumKind::Sha512Sri => {
                 if let Some(b64) = ck.value.strip_prefix("sha512-") {
                     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        let hex_val = hex::encode(bytes);
-                        if seen.insert(("SHA-512".to_string(), hex_val.clone())) {
-                            hashes.push(json!({ "alg": "SHA-512", "content": hex_val }));
+                        if bytes.len() == 64 {
+                            let hex_val = hex::encode(bytes);
+                            if seen.insert(("SHA-512".to_string(), hex_val.clone())) {
+                                hashes.push(json!({ "alg": "SHA-512", "content": hex_val }));
+                            }
                         }
                     }
                 }
@@ -367,9 +408,11 @@ fn map_cyclonedx_hashes(checksums: &[ArtifactChecksum]) -> (Vec<Value>, Vec<Stri
             ChecksumKind::Sha256Sri => {
                 if let Some(b64) = ck.value.strip_prefix("sha256-") {
                     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        let hex_val = hex::encode(bytes);
-                        if seen.insert(("SHA-256".to_string(), hex_val.clone())) {
-                            hashes.push(json!({ "alg": "SHA-256", "content": hex_val }));
+                        if bytes.len() == 32 {
+                            let hex_val = hex::encode(bytes);
+                            if seen.insert(("SHA-256".to_string(), hex_val.clone())) {
+                                hashes.push(json!({ "alg": "SHA-256", "content": hex_val }));
+                            }
                         }
                     }
                 }

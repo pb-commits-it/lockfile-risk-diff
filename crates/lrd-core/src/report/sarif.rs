@@ -117,7 +117,7 @@ pub fn render_sarif(reports: &[AuditReport]) -> Result<String, serde_json::Error
             .map(|delta| {
                 let mut m = HashMap::new();
                 for d in &delta.packages {
-                    if let Some(p) = build_purl(d.ecosystem, &d.name, &d.version, &d.source) {
+                    if let Some(p) = build_purl(d.ecosystem, d.sbom_name(), &d.version, &d.source) {
                         m.entry((d.name.as_str(), d.version.as_str())).or_insert(p);
                     }
                 }

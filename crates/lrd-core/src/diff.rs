@@ -1,12 +1,14 @@
 use crate::model::{
-    AddedPackage, BlastRadius, ChecksumMutation, DepEdge, DiffSummary, GoReplace, GoReplaceChange,
-    GoSelectionChange, GraphDiff, LockfileGraph, MutatedPackage, NodeKey, PackageNode,
-    PackageSource, RemovedPackage, UpdatedPackage, VersionDirection,
+    dependency_confusion_name_key, AddedPackage, BlastRadius, ChecksumMutation, DepEdge,
+    DiffSummary, GoReplace, GoReplaceChange, GoSelectionChange, GraphDiff, LockfileGraph,
+    MutatedPackage, NodeKey, PackageNode, PackageSource, RegistryFamily, RemovedPackage,
+    UpdatedPackage, VersionDirection,
 };
 use crate::parsers::go_sum::is_local_replace_path;
 use crate::version::{compare_versions, is_patch_or_minor_bump};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 /// Diff two parsed `LockfileGraph`s (base vs head) with multi-version safety,
 /// per-artifact checksum mutation detection, BFS shortest root introduction paths,
@@ -50,6 +52,7 @@ pub fn diff_graphs_with_limits(
     head: &LockfileGraph,
     limits: DiffLimits,
 ) -> GraphDiff {
+    let private_sources_by_name = collect_private_sources_by_name(base, head);
     let reclassified_head = reclassify_sourceless_switches(base, head);
     let head = reclassified_head.as_ref().unwrap_or(head);
     let reclassified_base = reclassify_workspace_to_official(base, head);
@@ -142,19 +145,45 @@ pub fn diff_graphs_with_limits(
             let olds = old_by_ver.get(ver).map(Vec::as_slice).unwrap_or(&[]);
             let news = new_by_ver.get(ver).map(Vec::as_slice).unwrap_or(&[]);
             if !olds.is_empty() && !news.is_empty() {
-                // Compare matching (name, version) entries.
-                // Match first by exact canonical source_key, then pair remaining same-version entries.
+                // Compare matching (name, version) entries:
+                // 1. Pair exact unchanged copies first (matching source_key, exact source, checksums,
+                //    and tarball-mismatch state) so adding a conflicting sibling never causes
+                //    spurious churn on an unchanged copy.
+                // 2. Pair remaining by canonical source_key.
+                // 3. Pair remaining same-version entries as in-place source mutations.
                 let mut used_old = vec![false; olds.len()];
                 let mut used_new = vec![false; news.len()];
+
+                for (ni, nn) in news.iter().enumerate() {
+                    if let Some((oi, _)) = olds.iter().enumerate().find(|(oi, on)| {
+                        !used_old[*oi]
+                            && on.key.source_key == nn.key.source_key
+                            && on.source == nn.source
+                            && on.checksums == nn.checksums
+                            && on.flags.tarball_name_mismatch == nn.flags.tarball_name_mismatch
+                    }) {
+                        used_old[oi] = true;
+                        used_new[ni] = true;
+                        if let Some(m) = check_in_place_mutation(olds[oi], nn, &intro_paths) {
+                            mutated_in_place.push(m);
+                        }
+                    }
+                }
+
                 let mut old_by_source: HashMap<&str, Vec<usize>> = HashMap::new();
                 for (oi, on) in olds.iter().enumerate().rev() {
-                    old_by_source
-                        .entry(on.key.source_key.as_str())
-                        .or_default()
-                        .push(oi);
+                    if !used_old[oi] {
+                        old_by_source
+                            .entry(on.key.source_key.as_str())
+                            .or_default()
+                            .push(oi);
+                    }
                 }
 
                 for (ni, nn) in news.iter().enumerate() {
+                    if used_new[ni] {
+                        continue;
+                    }
                     let Some(oi) = old_by_source
                         .get_mut(nn.key.source_key.as_str())
                         .and_then(Vec::pop)
@@ -372,8 +401,46 @@ pub fn diff_graphs_with_limits(
         replace_changes,
         go_selection_changes,
         blast_radii,
+        private_sources_by_name,
         warnings,
     }
+}
+
+/// Collect all non-official package sources (`Workspace`, `Path`, `Git`, `CustomRegistry`,
+/// `TarballUrl`) present in `base` or `head`, keyed by canonical name within the lockfile's
+/// registry family, excluding synthetic placeholder root names.
+fn collect_private_sources_by_name(
+    base: &LockfileGraph,
+    head: &LockfileGraph,
+) -> BTreeMap<String, Vec<String>> {
+    let family = head.ecosystem.registry_family();
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (side, graph) in [("base", base), ("head", head)] {
+        for node in graph.nodes.values() {
+            if matches!(node.source, PackageSource::OfficialRegistry { .. }) {
+                continue;
+            }
+            if matches!(node.source, PackageSource::Workspace)
+                && is_synthetic_workspace_root_name(&node.key.name)
+            {
+                continue;
+            }
+            let norm = dependency_confusion_name_key(family, &node.key.name);
+            if norm.is_empty() {
+                continue;
+            }
+            let desc = format!("{side}: {}", node.source.describe());
+            let list = map.entry(norm).or_default();
+            if list.len() < 4 && !list.contains(&desc) {
+                list.push(desc);
+            }
+        }
+    }
+    map
+}
+
+fn is_synthetic_workspace_root_name(name: &str) -> bool {
+    matches!(name, "poetry-project" | "npm-root" | "go.mod") || name.starts_with("importer:")
 }
 
 /// Lockfiles such as Cargo.lock record neither a source nor a path for local `path`
@@ -435,8 +502,8 @@ fn reclassify_sourceless_switches(
                 };
             }
             for edge in &mut node.dependencies {
-                if let Some(tk) = edge.target_key.as_ref().and_then(|k| remap.get(k)) {
-                    edge.target_key = Some(tk.clone());
+                if let Some(tk) = edge.target_key.as_deref().and_then(|k| remap.get(k)) {
+                    edge.target_key = Some(Arc::new(tk.clone()));
                 }
             }
             (node.key.clone(), node)
@@ -515,8 +582,8 @@ fn reclassify_workspace_to_official(
                 };
             }
             for edge in &mut node.dependencies {
-                if let Some(tk) = edge.target_key.as_ref().and_then(|k| remap.get(k)) {
-                    edge.target_key = Some(tk.clone());
+                if let Some(tk) = edge.target_key.as_deref().and_then(|k| remap.get(k)) {
+                    edge.target_key = Some(Arc::new(tk.clone()));
                 }
             }
             (node.key.clone(), node)
@@ -1117,9 +1184,16 @@ fn check_in_place_mutation(
         .cloned()
         .collect();
 
-    // Canonical source change (git+ vs crates.io, tarball URL vs registry, git revision, etc.).
-    // Note: Cargo git-index and sparse-index both map to canonical_key "official" -> NOT changed.
-    let source_changed = old_node.source.canonical_key() != new_node.source.canonical_key();
+    // Canonical source change (git+ vs crates.io, tarball URL vs registry, git revision, etc.),
+    // plus npm/pnpm official-host URL changes or newly introduced tarball package-name/version
+    // mismatches (Cargo git-index vs sparse-index both map to "official" -> NOT changed).
+    let tarball_mismatch_changed = new_node.flags.tarball_name_mismatch.is_some()
+        && old_node.flags.tarball_name_mismatch != new_node.flags.tarball_name_mismatch;
+    let npm_source_url_changed = old_node.key.ecosystem.registry_family() == RegistryFamily::Npm
+        && old_node.source != new_node.source;
+    let source_changed = old_node.source.canonical_key() != new_node.source.canonical_key()
+        || tarball_mismatch_changed
+        || npm_source_url_changed;
     let artifact_urls_changed =
         old_node.flags.external_artifact_urls != new_node.flags.external_artifact_urls;
     let sdist_downgrade = old_node.flags.has_wheels && new_node.flags.sdist_only;
@@ -1129,18 +1203,19 @@ fn check_in_place_mutation(
     let old_dep_set: HashSet<(&str, Option<&str>)> = old_node
         .dependencies
         .iter()
-        .map(|d| (d.target_name.as_str(), d.target_version.as_deref()))
+        .map(|d| (d.target_name.as_ref(), d.target_version.as_deref()))
         .collect();
     let new_dep_set: HashSet<(&str, Option<&str>)> = new_node
         .dependencies
         .iter()
-        .map(|d| (d.target_name.as_str(), d.target_version.as_deref()))
+        .map(|d| (d.target_name.as_ref(), d.target_version.as_deref()))
         .collect();
     let deps_changed = old_dep_set != new_dep_set;
 
     if checksum_changes.is_empty()
         && checksums_removed.is_empty()
         && !source_changed
+        && !tarball_mismatch_changed
         && !artifact_urls_changed
         && !sdist_downgrade
         && !req_build_added
@@ -1382,7 +1457,7 @@ fn compute_shortest_paths<'g>(graph: &'g LockfileGraph, budget: &mut WorkBudget)
             }
             let Some((target, _)) = edge
                 .target_key
-                .as_ref()
+                .as_deref()
                 .and_then(|tk| graph.nodes.get_key_value(tk))
             else {
                 continue;
@@ -1677,7 +1752,7 @@ fn count_reachable_new_nodes(
             }
             let Some((target, _)) = edge
                 .target_key
-                .as_ref()
+                .as_deref()
                 .and_then(|tk| head.nodes.get_key_value(tk))
             else {
                 continue;
@@ -1739,7 +1814,7 @@ fn compute_blast_radii(
             let Some(ref tk) = edge.target_key else {
                 continue;
             };
-            let Some(&tid) = key_to_id.get(tk) else {
+            let Some(&tid) = key_to_id.get(tk.as_ref()) else {
                 continue;
             };
             if seen_targets.insert(tid) {
@@ -2579,12 +2654,55 @@ mod graph_budget_tests {
         parse_lockfile(eco, s, None).unwrap()
     }
 
-    // An unrestricted long root name is not copied into every path at full length.
+    // An unrestricted long root name in a constructed graph is not copied into every path at full length.
     #[test]
     fn intro_path_elements_are_length_capped() {
-        let root = "r".repeat(100_000);
-        let b = parse(Ecosystem::Cargo, &cargo(&root, "1.0.0", &[]));
-        let h = parse(Ecosystem::Cargo, &cargo(&root, "1.0.1", &[]));
+        let root_name = "r".repeat(100_000);
+        let build_graph = |ver: &str| {
+            let mut g = LockfileGraph::new(Ecosystem::Cargo, "v4");
+            let root_key = NodeKey::new(Ecosystem::Cargo, &root_name, "0.1.0", "workspace");
+            let foo_key = NodeKey::new(Ecosystem::Cargo, "foo", ver, "official");
+            g.roots.push(root_key.clone());
+            g.nodes.insert(
+                root_key.clone(),
+                PackageNode {
+                    key: root_key,
+                    raw_name: root_name.clone(),
+                    source: PackageSource::Workspace,
+                    checksums: BTreeMap::new(),
+                    dependencies: vec![DepEdge {
+                        target_name: Arc::from("foo"),
+                        target_version: Some(Arc::from(ver)),
+                        target_key: Some(Arc::new(foo_key.clone())),
+                        kind: crate::model::DepKind::Normal,
+                        marker: None,
+                        owner_instance: None,
+                        target_instance: None,
+                    }],
+                    direct: true,
+                    flags: crate::model::LockfileFlags::default(),
+                    line: Some(1),
+                },
+            );
+            g.nodes.insert(
+                foo_key.clone(),
+                PackageNode {
+                    key: foo_key,
+                    raw_name: "foo".to_string(),
+                    source: PackageSource::OfficialRegistry {
+                        url: "https://github.com/rust-lang/crates.io-index".to_string(),
+                    },
+                    checksums: BTreeMap::new(),
+                    dependencies: Vec::new(),
+                    direct: true,
+                    flags: crate::model::LockfileFlags::default(),
+                    line: Some(2),
+                },
+            );
+            g
+        };
+        let b = build_graph("1.0.0");
+        let h = build_graph("1.0.1");
         let d = diff_graphs(&b, &h);
         let path = &d.updated[0].intro_path;
         assert_eq!(path.len(), 2, "{path:?}");

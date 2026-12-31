@@ -4,8 +4,12 @@ use crate::model::{
     Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
-use crate::parsers::SelectorIndex;
+use crate::parsers::{
+    charge_edge_budget, check_field_len, SelectorIndex, StringInterner, MAX_MARKER_BYTES,
+    MAX_PACKAGE_NAME_BYTES, MAX_URL_OR_PATH_BYTES, MAX_VERSION_BYTES,
+};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 const OFFICIAL_PYPI_HOSTS: &[&str] = &["pypi.org", "files.pythonhosted.org", "pypi.python.org"];
 
@@ -42,8 +46,9 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         })
         .unwrap_or_default();
 
-    let mut raw_deps: Vec<(NodeKey, Vec<UvDep>)> = Vec::with_capacity(packages.len());
+    let mut raw_deps: Vec<(Arc<NodeKey>, Vec<UvDep>)> = Vec::with_capacity(packages.len());
     let mut name_index = SelectorIndex::default();
+    let mut interner = StringInterner::default();
 
     for (idx, pkg_val) in packages.iter().enumerate() {
         let Some(tbl) = pkg_val.as_table() else {
@@ -57,16 +62,35 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 message: format!("package entry #{idx} missing 'name'"),
             })?
             .to_string();
+        check_field_len(
+            Ecosystem::Uv,
+            "package name",
+            &raw_name,
+            MAX_PACKAGE_NAME_BYTES,
+        )?;
         let canonical = normalize_pep503(&raw_name);
         let source = parse_uv_source(tbl.get("source"), members.contains(&canonical));
+        let source_key = source.canonical_key();
+        check_field_len(Ecosystem::Uv, "source", &source_key, MAX_URL_OR_PATH_BYTES)?;
         // Virtual / editable / path workspace roots may legitimately omit `version`.
         let version = tbl
             .get("version")
             .and_then(|v| v.as_str())
             .map(ToString::to_string)
             .unwrap_or_default();
+        check_field_len(
+            Ecosystem::Uv,
+            "package version",
+            &version,
+            MAX_VERSION_BYTES,
+        )?;
 
-        let key = NodeKey::new(Ecosystem::Uv, &canonical, &version, source.canonical_key());
+        let key = Arc::new(NodeKey::new(
+            Ecosystem::Uv,
+            &canonical,
+            &version,
+            source_key,
+        ));
 
         let mut checksums = BTreeMap::new();
         let mut flags = LockfileFlags::default();
@@ -96,24 +120,24 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         flags.sdist_only = has_sdist && wheel_count == 0;
 
         let mut deps = Vec::new();
-        collect_uv_dep_array(tbl.get("dependencies"), DepKind::Normal, &mut deps);
+        collect_uv_dep_array(tbl.get("dependencies"), DepKind::Normal, &mut deps)?;
         // uv.lock models optional-dependencies, dev-dependencies, and dependency-groups as tables
         // mapping extra/group name -> array of dependency tables.
         collect_uv_dep_table_or_array(
             tbl.get("optional-dependencies"),
             DepKind::Optional,
             &mut deps,
-        );
-        collect_uv_dep_table_or_array(tbl.get("dev-dependencies"), DepKind::Dev, &mut deps);
-        collect_uv_dep_table_or_array(tbl.get("dependency-groups"), DepKind::Dev, &mut deps);
+        )?;
+        collect_uv_dep_table_or_array(tbl.get("dev-dependencies"), DepKind::Dev, &mut deps)?;
+        collect_uv_dep_table_or_array(tbl.get("dependency-groups"), DepKind::Dev, &mut deps)?;
 
         let is_root = matches!(source, PackageSource::Workspace);
         if is_root {
-            graph.roots.push(key.clone());
+            graph.roots.push((*key).clone());
         }
 
         let node = PackageNode {
-            key: key.clone(),
+            key: (*key).clone(),
             raw_name,
             source,
             checksums,
@@ -124,16 +148,17 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         };
 
         name_index.insert(&canonical, &key);
-        raw_deps.push((key.clone(), deps));
-        graph.nodes.insert(key, node);
+        raw_deps.push((Arc::clone(&key), deps));
+        graph.nodes.insert((*key).clone(), node);
     }
 
-    let mut direct_targets = Vec::new();
+    let mut direct_targets: Vec<Arc<NodeKey>> = Vec::new();
+    let mut total_edges = 0usize;
     let mut unmatched = 0usize;
     let mut continue_unreported = false;
     let roots: HashSet<NodeKey> = graph.roots.iter().cloned().collect();
     for (owner_key, deps) in raw_deps {
-        let owner_is_root = roots.contains(&owner_key);
+        let owner_is_root = roots.contains(owner_key.as_ref());
         let mut edges = Vec::with_capacity(deps.len());
         for dep in deps {
             let target_key = match resolve_uv_dep(&name_index, &dep, &members) {
@@ -157,20 +182,21 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             };
             if owner_is_root {
                 if let Some(ref tk) = target_key {
-                    direct_targets.push(tk.clone());
+                    direct_targets.push(Arc::clone(tk));
                 }
             }
+            charge_edge_budget(Ecosystem::Uv, &mut total_edges, 1)?;
             edges.push(DepEdge {
-                target_name: dep.name,
-                target_version: dep.version,
+                target_name: interner.intern(&dep.name),
+                target_version: interner.intern_opt(dep.version.as_deref()),
                 target_key,
                 kind: dep.kind,
-                marker: dep.marker,
+                marker: interner.intern_opt(dep.marker.as_deref()),
                 owner_instance: None,
                 target_instance: None,
             });
         }
-        if let Some(node) = graph.nodes.get_mut(&owner_key) {
+        if let Some(node) = graph.nodes.get_mut(owner_key.as_ref()) {
             node.dependencies = edges;
         }
     }
@@ -183,7 +209,7 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     }
 
     for tk in direct_targets {
-        if let Some(node) = graph.nodes.get_mut(&tk) {
+        if let Some(node) = graph.nodes.get_mut(tk.as_ref()) {
             node.direct = true;
         }
     }
@@ -364,33 +390,57 @@ fn describe_selector(dep: &UvDep) -> String {
 
 /// Outcome of resolving one uv dependency reference.
 enum UvResolution {
-    Resolved(NodeKey),
+    Resolved(Arc<NodeKey>),
     /// No locked package has the name.
     Missing,
     /// Packages with the name exist, but none matches the explicit version/source selector.
     Unmatched,
 }
 
-fn collect_uv_dep_array(val: Option<&toml::Value>, kind: DepKind, out: &mut Vec<UvDep>) {
+fn collect_uv_dep_array(
+    val: Option<&toml::Value>,
+    kind: DepKind,
+    out: &mut Vec<UvDep>,
+) -> Result<(), LrdError> {
     let Some(arr) = val.and_then(|v| v.as_array()) else {
-        return;
+        return Ok(());
     };
     for item in arr {
         if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+            check_field_len(
+                Ecosystem::Uv,
+                "dependency name",
+                name,
+                MAX_PACKAGE_NAME_BYTES,
+            )?;
+            let version = item
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            if let Some(ref v) = version {
+                check_field_len(Ecosystem::Uv, "dependency version", v, MAX_VERSION_BYTES)?;
+            }
+            let marker = item
+                .get("marker")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            if let Some(ref m) = marker {
+                check_field_len(Ecosystem::Uv, "dependency marker", m, MAX_MARKER_BYTES)?;
+            }
             out.push(UvDep {
                 name: normalize_pep503(name),
-                version: item
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
+                version,
                 source: item.get("source").cloned(),
-                marker: item
-                    .get("marker")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
+                marker,
                 kind,
             });
         } else if let Some(name) = item.as_str() {
+            check_field_len(
+                Ecosystem::Uv,
+                "dependency name",
+                name,
+                MAX_PACKAGE_NAME_BYTES,
+            )?;
             out.push(UvDep {
                 name: normalize_pep503(name),
                 version: None,
@@ -400,19 +450,25 @@ fn collect_uv_dep_array(val: Option<&toml::Value>, kind: DepKind, out: &mut Vec<
             });
         }
     }
+    Ok(())
 }
 
-fn collect_uv_dep_table_or_array(val: Option<&toml::Value>, kind: DepKind, out: &mut Vec<UvDep>) {
+fn collect_uv_dep_table_or_array(
+    val: Option<&toml::Value>,
+    kind: DepKind,
+    out: &mut Vec<UvDep>,
+) -> Result<(), LrdError> {
     let Some(v) = val else {
-        return;
+        return Ok(());
     };
     if let Some(tbl) = v.as_table() {
         for (_group, group_val) in tbl {
-            collect_uv_dep_array(Some(group_val), kind, out);
+            collect_uv_dep_array(Some(group_val), kind, out)?;
         }
     } else if v.is_array() {
-        collect_uv_dep_array(Some(v), kind, out);
+        collect_uv_dep_array(Some(v), kind, out)?;
     }
+    Ok(())
 }
 
 fn collect_package_header_lines(content: &str) -> Vec<usize> {

@@ -2,6 +2,56 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
+
+pub(crate) mod arc_str_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Arc<str>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(val)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<str>, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(Arc::from(s))
+    }
+}
+
+pub(crate) mod opt_arc_str_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Option<Arc<str>>, s: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => s.serialize_some(v.as_ref()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<str>>, D::Error> {
+        let opt = Option::<String>::deserialize(d)?;
+        Ok(opt.map(Arc::from))
+    }
+}
+
+pub(crate) mod opt_arc_node_key_serde {
+    use super::NodeKey;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Option<Arc<NodeKey>>, s: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => s.serialize_some(v.as_ref()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<NodeKey>>, D::Error> {
+        let opt = Option::<NodeKey>::deserialize(d)?;
+        Ok(opt.map(Arc::new))
+    }
+}
 
 /// Canonical package registry family shared across lockfile formats targeting the same registry.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -256,20 +306,43 @@ pub enum DepKind {
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DepEdge {
-    pub target_name: String,
-    pub target_version: Option<String>,
-    pub target_key: Option<NodeKey>,
+    #[serde(with = "arc_str_serde")]
+    pub target_name: Arc<str>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_str_serde"
+    )]
+    pub target_version: Option<Arc<str>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_node_key_serde"
+    )]
+    pub target_key: Option<Arc<NodeKey>>,
     pub kind: DepKind,
     /// Environment marker guarding this edge (uv `marker = "..."`), when recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub marker: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_str_serde"
+    )]
+    pub marker: Option<Arc<str>>,
     /// Resolution instance of the *owner* this edge belongs to (pnpm peer-dependency context,
     /// e.g. `(react@18.2.0)`). `None` means the edge applies to every instance of the owner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_instance: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_str_serde"
+    )]
+    pub owner_instance: Option<Arc<str>>,
     /// Resolution instance of the target reached through this edge (pnpm peer context).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_instance: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_str_serde"
+    )]
+    pub target_instance: Option<Arc<str>>,
 }
 
 /// Ecosystem-specific structural metadata captured directly from the lockfile.
@@ -497,6 +570,11 @@ pub struct GraphDiff {
     /// Bounded blast-radius impact per changed head node.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub blast_radii: BTreeMap<NodeKey, BlastRadius>,
+    /// Non-official (`Workspace`, `Path`, `Git`, `CustomRegistry`, `TarballUrl`) package sources
+    /// observed in base or head, indexed by canonical package name within the lockfile's registry
+    /// family, so dependency confusion is caught even when the private/workspace copy stays locked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub private_sources_by_name: BTreeMap<String, Vec<String>>,
     /// Analysis limits reached while diffing (results past the limit are incomplete).
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -817,6 +895,10 @@ pub struct PackageDelta {
     pub ecosystem: Ecosystem,
     pub registry_family: RegistryFamily,
     pub name: String,
+    /// Un-normalized package name from the lockfile (preserves dots in PyPI names such as
+    /// `zope.interface` for PURL and SBOM component names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_name: Option<String>,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_version: Option<String>,
@@ -832,6 +914,16 @@ pub struct PackageDelta {
     pub blast_radius: Option<BlastRadius>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_ids: Vec<RuleId>,
+}
+
+impl PackageDelta {
+    /// Original package name for SBOM component display and PURL encoding (preserving PyPI dots).
+    pub fn sbom_name(&self) -> &str {
+        self.raw_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
 }
 
 /// Structured SBOM delta payload attached to an `AuditReport`.
@@ -944,6 +1036,16 @@ pub struct GoSumdbCheck {
     pub checked_artifacts: Vec<String>,
     /// Reason verification failed or could not be attempted.
     pub error: Option<String>,
+}
+
+/// Normalize a package name within its registry family for dependency-confusion comparison.
+pub fn dependency_confusion_name_key(family: RegistryFamily, name: &str) -> String {
+    match family {
+        RegistryFamily::Pypi => normalize_pep503(name),
+        RegistryFamily::Cargo => name.trim().to_ascii_lowercase().replace('_', "-"),
+        RegistryFamily::Npm => name.trim().to_ascii_lowercase(),
+        RegistryFamily::Go => name.trim().to_string(),
+    }
 }
 
 /// Normalize Python package names per PEP 503 (`lowercase` + collapse runs of `[-_.]+` to `-`).

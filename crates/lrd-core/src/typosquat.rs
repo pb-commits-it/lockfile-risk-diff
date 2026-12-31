@@ -82,6 +82,13 @@ fn hist_l1(a: &CharHist, b: &CharHist) -> usize {
         .sum()
 }
 
+/// Maximum accepted npm package name length in typosquat grammar & scope screening.
+const MAX_NPM_NAME_BYTES: usize = 214;
+/// Maximum accepted package name length across non-npm ecosystems in typosquat screening.
+const MAX_GENERAL_NAME_BYTES: usize = 512;
+/// Hard ceiling on hyphen-split probes per candidate in `check_unscoped_impersonating_scoped`.
+const MAX_UNSCOPED_SCOPE_SPLITS: usize = 32;
+
 /// Fast indexed typosquat matcher backed by HashSet exact lookup, collapsed/skeleton/token maps,
 /// length-bucketed scope and Damerau-Levenshtein scanning, and reusable scratch buffers.
 pub struct TyposquatIndex {
@@ -95,6 +102,11 @@ pub struct TyposquatIndex {
     /// Scoped npm targets indexed by scope-body character length (excluding leading `@`) so
     /// out-of-budget scope similarity stays strictly length-pruned and linear.
     by_scope_len: HashMap<usize, Vec<usize>>,
+    /// Known npm scope bodies (without leading `@`) for O(1) prefix filtering in
+    /// `check_unscoped_impersonating_scoped`.
+    scoped_scopes: HashSet<String>,
+    max_scope_len: usize,
+    max_scoped_len: usize,
     targets: Vec<TargetEntry>,
 }
 
@@ -229,6 +241,9 @@ impl TyposquatIndex {
             by_leaf: HashMap::new(),
             by_len: HashMap::new(),
             by_scope_len: HashMap::new(),
+            scoped_scopes: HashSet::new(),
+            max_scope_len: 0,
+            max_scoped_len: 0,
             targets: Vec::new(),
         };
 
@@ -271,8 +286,15 @@ impl TyposquatIndex {
         self.by_len.entry(char_len).or_default().push(idx);
         if self.ecosystem.registry_family() == RegistryFamily::Npm {
             if let Some(ref scope) = scope_or_org {
-                let body_len = scope.trim_start_matches('@').chars().count();
+                let body = scope.trim_start_matches('@');
+                let body_len = body.chars().count();
                 self.by_scope_len.entry(body_len).or_default().push(idx);
+                if body.len() <= MAX_NPM_NAME_BYTES && lower.len() <= MAX_NPM_NAME_BYTES {
+                    self.scoped_scopes.insert(body.to_string());
+                    self.max_scope_len = self.max_scope_len.max(body.len());
+                    let unscoped_len = body.len().saturating_add(1).saturating_add(leaf_name.len());
+                    self.max_scoped_len = self.max_scoped_len.max(unscoped_len);
+                }
             }
         }
 
@@ -287,17 +309,36 @@ impl TyposquatIndex {
         });
     }
 
-    /// Screen a newly added package name using both linear O(len) checks (unconditional) and
-    /// budgeted Damerau-Levenshtein scanning.
+    /// Screen a newly added package name using both linear O(len) checks and budgeted
+    /// Damerau-Levenshtein scanning.
     pub fn check(&self, candidate: &str, scratch: &mut DlScratch) -> Option<TyposquatMatch> {
-        if let Some(fast) = self.check_fast_o_len(candidate, true) {
+        if let Some(fast) = self.check_fast_o_len_with_budget(candidate, true, scratch) {
             return Some(fast);
         }
         self.check_dl_with_budget(candidate, scratch)
     }
 
-    /// Linear-time O(name length) screening that runs unconditionally outside `DlScratch`'s work
-    /// budget:
+    /// Linear-time O(name length) screening without charging a `DlScratch` budget.
+    pub fn check_fast_o_len(
+        &self,
+        candidate: &str,
+        is_registry_sourced: bool,
+    ) -> Option<TyposquatMatch> {
+        self.check_fast_o_len_inner(candidate, is_registry_sourced, None)
+    }
+
+    /// Linear-time O(name length) screening that charges unscoped->scoped hyphen split probes
+    /// against `scratch`'s work budget while running all other O(len) checks unconditionally.
+    pub fn check_fast_o_len_with_budget(
+        &self,
+        candidate: &str,
+        is_registry_sourced: bool,
+        scratch: &mut DlScratch,
+    ) -> Option<TyposquatMatch> {
+        self.check_fast_o_len_inner(candidate, is_registry_sourced, Some(scratch))
+    }
+
+    /// Core linear-time O(name length) screening:
     /// 1. Categorical non-ASCII / control / registry-grammar rejection with `U+XXXX` witnesses;
     /// 2. Exact protected-corpus short-circuit;
     /// 3. Bidirectional npm scope confusion & length-pruned scope-name similarity;
@@ -305,16 +346,20 @@ impl TyposquatIndex {
     /// 5. Confusable skeleton lookup;
     /// 6. Delimiter token-permutation lookup;
     /// 7. Affix / combo-squat lookup (and Go org combo/skeleton lookup).
-    pub fn check_fast_o_len(
+    fn check_fast_o_len_inner(
         &self,
         candidate: &str,
         is_registry_sourced: bool,
+        scratch: Option<&mut DlScratch>,
     ) -> Option<TyposquatMatch> {
         // 1. Categorical ASCII & registry name-grammar rejection for registry-sourced names.
         if is_registry_sourced {
             if let Some(hit) = self.check_non_ascii_or_invalid_name(candidate) {
                 return Some(hit);
             }
+        }
+        if candidate.len() > MAX_GENERAL_NAME_BYTES {
+            return None;
         }
 
         let lower = canonical_for_match(self.ecosystem, candidate);
@@ -339,7 +384,7 @@ impl TyposquatIndex {
                 if let Some(m) = self.check_npm_scope_confusion(ns, &cand_leaf) {
                     return Some(m);
                 }
-            } else if let Some(m) = self.check_unscoped_impersonating_scoped(&lower) {
+            } else if let Some(m) = self.check_unscoped_impersonating_scoped(&lower, scratch) {
                 return Some(m);
             }
         }
@@ -499,20 +544,25 @@ impl TyposquatIndex {
         }
         if !bad_codes.is_empty() {
             // Defense-in-depth: also identify the impersonated corpus package when the
-            // confusable skeleton (after stripping format/control/invisible chars) matches.
-            let stripped: String = candidate
-                .chars()
-                .filter(|c| !is_invisible_or_control(*c))
-                .collect();
-            let (_, stripped_leaf) = split_namespace(
-                self.ecosystem,
-                &canonical_for_match(self.ecosystem, &stripped),
-            );
-            let skel = confusable_skeleton(&collapse_delimiters(&stripped_leaf));
-            let (target, from_sibling) = if skel.len() >= 4 {
-                if let Some(&idx) = self.by_skeleton.get(&skel) {
-                    let t = &self.targets[idx];
-                    (t.raw.clone(), t.from_sibling)
+            // confusable skeleton (after stripping format/control/invisible chars) matches,
+            // skipping skeleton allocation for oversized inputs.
+            let (target, from_sibling) = if candidate.len() <= MAX_GENERAL_NAME_BYTES {
+                let stripped: String = candidate
+                    .chars()
+                    .filter(|c| !is_invisible_or_control(*c))
+                    .collect();
+                let (_, stripped_leaf) = split_namespace(
+                    self.ecosystem,
+                    &canonical_for_match(self.ecosystem, &stripped),
+                );
+                let skel = confusable_skeleton(&collapse_delimiters(&stripped_leaf));
+                if skel.len() >= 4 {
+                    if let Some(&idx) = self.by_skeleton.get(&skel) {
+                        let t = &self.targets[idx];
+                        (t.raw.clone(), t.from_sibling)
+                    } else {
+                        ("ASCII registry identifier".to_string(), false)
+                    }
                 } else {
                     ("ASCII registry identifier".to_string(), false)
                 }
@@ -642,30 +692,54 @@ impl TyposquatIndex {
 
     /// Bidirectional npm scope confusion: flag an unscoped package `scope-pkg` when `@scope/pkg`
     /// is a protected corpus package (exact unscoped names already in corpus short-circuited
-    /// before this step).
-    fn check_unscoped_impersonating_scoped(&self, lower: &str) -> Option<TyposquatMatch> {
+    /// before this step). Strictly bounded: O(1) length reject, zero `format!` allocations,
+    /// capped at `max_scope_len` and `MAX_UNSCOPED_SCOPE_SPLITS`, and charged to `scratch`.
+    fn check_unscoped_impersonating_scoped(
+        &self,
+        lower: &str,
+        mut scratch: Option<&mut DlScratch>,
+    ) -> Option<TyposquatMatch> {
+        if self.scoped_scopes.is_empty()
+            || lower.len() > self.max_scoped_len
+            || lower.len() > MAX_NPM_NAME_BYTES
+        {
+            return None;
+        }
+        let mut splits_checked = 0usize;
         for (pos, ch) in lower.char_indices() {
+            if pos > self.max_scope_len {
+                break;
+            }
             if ch != '-' || pos == 0 || pos + 1 >= lower.len() {
                 continue;
             }
+            splits_checked += 1;
+            if splits_checked > MAX_UNSCOPED_SCOPE_SPLITS {
+                break;
+            }
+            if let Some(sc) = scratch.as_deref_mut() {
+                if !sc.charge(1) {
+                    return None;
+                }
+            }
             let scope = &lower[..pos];
+            if !self.scoped_scopes.contains(scope) {
+                continue;
+            }
             let pkg = &lower[pos + 1..];
-            let scoped = format!("@{scope}/{pkg}");
-            if self.exact.contains(&scoped) {
-                if let Some(indices) = self.by_leaf.get(pkg) {
-                    for &idx in indices {
-                        let t = &self.targets[idx];
-                        if t.lower == scoped {
-                            return Some(TyposquatMatch {
-                                target: t.raw.clone(),
-                                from_repo_sibling: t.from_sibling,
-                                kind: TyposquatKind::ScopeConfusion,
-                                witness: Some(format!(
-                                    "unscoped name resembles scoped package '{}'",
-                                    t.raw
-                                )),
-                            });
-                        }
+            if let Some(indices) = self.by_leaf.get(pkg) {
+                for &idx in indices {
+                    let t = &self.targets[idx];
+                    if t.scope_or_org.as_deref().and_then(|s| s.strip_prefix('@')) == Some(scope) {
+                        return Some(TyposquatMatch {
+                            target: t.raw.clone(),
+                            from_repo_sibling: t.from_sibling,
+                            kind: TyposquatKind::ScopeConfusion,
+                            witness: Some(format!(
+                                "unscoped name resembles scoped package '{}'",
+                                t.raw
+                            )),
+                        });
                     }
                 }
             }
@@ -960,6 +1034,16 @@ fn is_invisible_or_control(ch: char) -> bool {
 fn validate_ascii_registry_grammar(family: RegistryFamily, name: &str) -> Option<String> {
     if name.is_empty() {
         return Some("empty package name".to_string());
+    }
+    let max_len = match family {
+        RegistryFamily::Npm => MAX_NPM_NAME_BYTES,
+        RegistryFamily::Cargo | RegistryFamily::Pypi | RegistryFamily::Go => MAX_GENERAL_NAME_BYTES,
+    };
+    if name.len() > max_len {
+        return Some(format!(
+            "package name length ({} bytes) exceeds {max_len}-byte registry limit",
+            name.len()
+        ));
     }
     match family {
         RegistryFamily::Cargo => {

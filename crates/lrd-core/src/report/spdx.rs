@@ -4,7 +4,7 @@
 use crate::model::{
     ArtifactChecksum, AuditReport, ChecksumKind, DeltaChangeKind, PackageDelta, PackageSource,
 };
-use crate::report::purl::build_purl;
+use crate::report::purl::{build_purl, is_valid_sbom_url};
 use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -56,6 +56,7 @@ pub fn render_spdx(reports: &[AuditReport]) -> Result<String, String> {
         ns_hasher.update(&tuple_bytes);
         ns_hasher.update(b"\n");
 
+        let sbom_name = delta.sbom_name();
         if delta.change == DeltaChangeKind::Removed {
             annotations.push(json!({
                 "annotationType": "OTHER",
@@ -63,17 +64,17 @@ pub fn render_spdx(reports: &[AuditReport]) -> Result<String, String> {
                 "annotationDate": created,
                 "comment": format!(
                     "removed: {}:{}@{} ({})",
-                    delta.lockfile_path, delta.name, delta.version, delta.registry_family
+                    delta.lockfile_path, sbom_name, delta.version, delta.registry_family
                 ),
             }));
             continue;
         }
 
-        let spdx_id = compute_spdx_id(&delta.name, &tuple_bytes);
+        let spdx_id = compute_spdx_id(sbom_name, &tuple_bytes);
         if !seen_ids.insert(spdx_id.clone()) {
             return Err(format!(
                 "SPDXID collision detected for '{}@{}' ({spdx_id})",
-                delta.name, delta.version
+                sbom_name, delta.version
             ));
         }
         emitted_ids.insert(spdx_id.clone());
@@ -85,13 +86,22 @@ pub fn render_spdx(reports: &[AuditReport]) -> Result<String, String> {
                 delta.version.as_str(),
             ))
             .or_insert_with(|| spdx_id.clone());
+        if sbom_name != delta.name.as_str() {
+            id_by_pkg
+                .entry((
+                    delta.lockfile_path.as_str(),
+                    sbom_name,
+                    delta.version.as_str(),
+                ))
+                .or_insert_with(|| spdx_id.clone());
+        }
 
         let (checksums, go_h1_notes) = map_spdx_checksums(&delta.checksums);
         let download_location = spdx_download_location(delta);
 
         let mut pkg = json!({
             "SPDXID": spdx_id,
-            "name": delta.name,
+            "name": sbom_name,
             "versionInfo": delta.version,
             "downloadLocation": download_location,
             "filesAnalyzed": false,
@@ -99,8 +109,7 @@ pub fn render_spdx(reports: &[AuditReport]) -> Result<String, String> {
         if !checksums.is_empty() {
             pkg["checksums"] = json!(checksums);
         }
-        if let Some(purl) = build_purl(delta.ecosystem, &delta.name, &delta.version, &delta.source)
-        {
+        if let Some(purl) = build_purl(delta.ecosystem, sbom_name, &delta.version, &delta.source) {
             pkg["externalRefs"] = json!([{
                 "referenceCategory": "PACKAGE-MANAGER",
                 "referenceType": "purl",
@@ -125,13 +134,22 @@ pub fn render_spdx(reports: &[AuditReport]) -> Result<String, String> {
     }
 
     // Build DESCRIBES + DEPENDS_ON relationships strictly referencing emitted IDs.
+    // Per SPDX 2.3, empty or removal-only documents emit `DESCRIBES -> NONE`.
     let mut relationships: Vec<Value> = Vec::new();
-    for id in &document_describes {
+    if document_describes.is_empty() {
         relationships.push(json!({
             "spdxElementId": "SPDXRef-DOCUMENT",
             "relationshipType": "DESCRIBES",
-            "relatedSpdxElement": id,
+            "relatedSpdxElement": "NONE",
         }));
+    } else {
+        for id in &document_describes {
+            relationships.push(json!({
+                "spdxElementId": "SPDXRef-DOCUMENT",
+                "relationshipType": "DESCRIBES",
+                "relatedSpdxElement": id,
+            }));
+        }
     }
 
     let mut depends_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -252,6 +270,7 @@ pub fn validate_spdx_referential_integrity(doc: &Value) -> Result<(), String> {
         }
     }
 
+    let mut has_describes = false;
     if let Some(rels) = doc.get("relationships").and_then(Value::as_array) {
         for r in rels {
             let src = r
@@ -262,13 +281,21 @@ pub fn validate_spdx_referential_integrity(doc: &Value) -> Result<(), String> {
                 .get("relatedSpdxElement")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "relationship missing relatedSpdxElement".to_string())?;
+            if r.get("relationshipType").and_then(Value::as_str) == Some("DESCRIBES")
+                && src == "SPDXRef-DOCUMENT"
+            {
+                has_describes = true;
+            }
             if !known_ids.contains(src) {
                 return Err(format!("dangling relationship spdxElementId '{src}'"));
             }
-            if !known_ids.contains(dst) {
+            if !matches!(dst, "NONE" | "NOASSERTION") && !known_ids.contains(dst) {
                 return Err(format!("dangling relationship relatedSpdxElement '{dst}'"));
             }
         }
+    }
+    if !has_describes {
+        return Err("SPDX document missing required DESCRIBES relationship".to_string());
     }
 
     Ok(())
@@ -332,8 +359,8 @@ fn compute_spdx_id(name: &str, tuple_bytes: &[u8]) -> String {
 
 fn spdx_download_location(delta: &PackageDelta) -> String {
     if let Some(url) = delta.checksums.iter().find_map(|c| c.url.as_deref()) {
-        if !url.trim().is_empty() {
-            return url.to_string();
+        if is_valid_sbom_url(url) {
+            return url.trim().to_string();
         }
     }
     match &delta.source {
@@ -341,9 +368,9 @@ fn spdx_download_location(delta: &PackageDelta) -> String {
         | PackageSource::CustomRegistry { url }
         | PackageSource::OfficialRegistry { url }
         | PackageSource::Git { url, .. }
-            if !url.trim().is_empty() =>
+            if is_valid_sbom_url(url) =>
         {
-            url.clone()
+            url.trim().to_string()
         }
         _ => "NOASSERTION".to_string(),
     }
@@ -371,22 +398,32 @@ fn map_spdx_checksums(checksums: &[ArtifactChecksum]) -> (Vec<Value>, Vec<String
         match ck.kind {
             ChecksumKind::Sha256Hex => {
                 let hex_val = ck.value.to_ascii_lowercase();
-                if seen.insert(("SHA256".to_string(), hex_val.clone())) {
+                if hex_val.len() == 64
+                    && hex_val.bytes().all(|b| b.is_ascii_hexdigit())
+                    && seen.insert(("SHA256".to_string(), hex_val.clone()))
+                {
                     out.push(json!({ "algorithm": "SHA256", "checksumValue": hex_val }));
                 }
             }
             ChecksumKind::Sha1Hex => {
                 let hex_val = ck.value.to_ascii_lowercase();
-                if seen.insert(("SHA1".to_string(), hex_val.clone())) {
+                if hex_val.len() == 40
+                    && hex_val.bytes().all(|b| b.is_ascii_hexdigit())
+                    && seen.insert(("SHA1".to_string(), hex_val.clone()))
+                {
                     out.push(json!({ "algorithm": "SHA1", "checksumValue": hex_val }));
                 }
             }
             ChecksumKind::Sha512Sri => {
                 if let Some(b64) = ck.value.strip_prefix("sha512-") {
                     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        let hex_val = hex::encode(bytes);
-                        if seen.insert(("SHA512".to_string(), hex_val.clone())) {
-                            out.push(json!({ "algorithm": "SHA512", "checksumValue": hex_val }));
+                        if bytes.len() == 64 {
+                            let hex_val = hex::encode(bytes);
+                            if seen.insert(("SHA512".to_string(), hex_val.clone())) {
+                                out.push(
+                                    json!({ "algorithm": "SHA512", "checksumValue": hex_val }),
+                                );
+                            }
                         }
                     }
                 }
@@ -394,9 +431,13 @@ fn map_spdx_checksums(checksums: &[ArtifactChecksum]) -> (Vec<Value>, Vec<String
             ChecksumKind::Sha256Sri => {
                 if let Some(b64) = ck.value.strip_prefix("sha256-") {
                     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        let hex_val = hex::encode(bytes);
-                        if seen.insert(("SHA256".to_string(), hex_val.clone())) {
-                            out.push(json!({ "algorithm": "SHA256", "checksumValue": hex_val }));
+                        if bytes.len() == 32 {
+                            let hex_val = hex::encode(bytes);
+                            if seen.insert(("SHA256".to_string(), hex_val.clone())) {
+                                out.push(
+                                    json!({ "algorithm": "SHA256", "checksumValue": hex_val }),
+                                );
+                            }
                         }
                     }
                 }

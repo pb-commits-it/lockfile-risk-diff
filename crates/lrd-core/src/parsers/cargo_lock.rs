@@ -3,8 +3,12 @@ use crate::model::{
     ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, LockfileFlags, LockfileGraph,
     NodeKey, PackageNode, PackageSource,
 };
-use crate::parsers::SelectorIndex;
+use crate::parsers::{
+    charge_edge_budget, check_field_len, SelectorIndex, StringInterner, MAX_PACKAGE_NAME_BYTES,
+    MAX_URL_OR_PATH_BYTES, MAX_VERSION_BYTES,
+};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 const OFFICIAL_CARGO_GIT_INDEX: &str = "https://github.com/rust-lang/crates.io-index";
 const OFFICIAL_CARGO_SPARSE_INDEX: &str = "https://index.crates.io/";
@@ -44,8 +48,9 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         });
     };
 
-    let mut raw_deps: Vec<(NodeKey, Vec<String>)> = Vec::with_capacity(packages.len());
+    let mut raw_deps: Vec<(Arc<NodeKey>, Vec<String>)> = Vec::with_capacity(packages.len());
     let mut name_index = SelectorIndex::default();
+    let mut interner = StringInterner::default();
     let path_dep_names = sourceless_deps_of_sourced_packages(packages);
 
     for (idx, pkg_val) in packages.iter().enumerate() {
@@ -71,6 +76,18 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 message: format!("package '{name}' missing 'version'"),
             })?
             .to_string();
+        check_field_len(
+            Ecosystem::Cargo,
+            "package name",
+            &name,
+            MAX_PACKAGE_NAME_BYTES,
+        )?;
+        check_field_len(
+            Ecosystem::Cargo,
+            "package version",
+            &version,
+            MAX_VERSION_BYTES,
+        )?;
 
         if let Some(src_val) = tbl.get("source") {
             if !src_val.is_str() {
@@ -83,6 +100,9 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             }
         }
         let source_str = tbl.get("source").and_then(|v| v.as_str());
+        if let Some(s) = source_str {
+            check_field_len(Ecosystem::Cargo, "package source", s, MAX_URL_OR_PATH_BYTES)?;
+        }
         let checksum_str = tbl.get("checksum").and_then(|v| v.as_str());
 
         let mut source = classify_cargo_source(source_str);
@@ -91,7 +111,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 path: UNRECORDED_PATH.to_string(),
             };
         }
-        let key = NodeKey::new(Ecosystem::Cargo, &name, &version, source.canonical_key());
+        let key = Arc::new(NodeKey::new(
+            Ecosystem::Cargo,
+            &name,
+            &version,
+            source.canonical_key(),
+        ));
 
         let mut checksums = BTreeMap::new();
         if let Some(ck) = checksum_str {
@@ -127,6 +152,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                             ),
                         });
                     };
+                    check_field_len(
+                        Ecosystem::Cargo,
+                        "dependency spec",
+                        s,
+                        MAX_URL_OR_PATH_BYTES,
+                    )?;
                     out.push(s.to_string());
                 }
                 out
@@ -135,11 +166,11 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
 
         let is_root = matches!(source, PackageSource::Workspace);
         if is_root {
-            graph.roots.push(key.clone());
+            graph.roots.push((*key).clone());
         }
 
         let node = PackageNode {
-            key: key.clone(),
+            key: (*key).clone(),
             raw_name: name.clone(),
             source,
             checksums,
@@ -150,15 +181,16 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
         };
 
         name_index.insert(&name, &key);
-        raw_deps.push((key.clone(), dep_strs));
-        graph.nodes.insert(key, node);
+        raw_deps.push((Arc::clone(&key), dep_strs));
+        graph.nodes.insert((*key).clone(), node);
     }
 
     // Resolve dependency edges against parsed nodes.
-    let mut direct_targets: Vec<NodeKey> = Vec::new();
+    let mut direct_targets: Vec<Arc<NodeKey>> = Vec::new();
+    let mut total_edges = 0usize;
     let roots: HashSet<NodeKey> = graph.roots.iter().cloned().collect();
     for (owner_key, deps) in raw_deps {
-        let owner_is_root = roots.contains(&owner_key);
+        let owner_is_root = roots.contains(owner_key.as_ref());
         let mut edges = Vec::with_capacity(deps.len());
         for spec in deps {
             let (target_name, target_ver, target_src) = parse_cargo_dep_spec(&spec);
@@ -170,12 +202,13 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             );
             if owner_is_root {
                 if let Some(ref tk) = target_key {
-                    direct_targets.push(tk.clone());
+                    direct_targets.push(Arc::clone(tk));
                 }
             }
+            charge_edge_budget(Ecosystem::Cargo, &mut total_edges, 1)?;
             edges.push(DepEdge {
-                target_name,
-                target_version: target_ver,
+                target_name: interner.intern(&target_name),
+                target_version: interner.intern_opt(target_ver.as_deref()),
                 target_key,
                 kind: DepKind::Normal,
                 marker: None,
@@ -183,13 +216,13 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                 target_instance: None,
             });
         }
-        if let Some(node) = graph.nodes.get_mut(&owner_key) {
+        if let Some(node) = graph.nodes.get_mut(owner_key.as_ref()) {
             node.dependencies = edges;
         }
     }
 
     for tk in direct_targets {
-        if let Some(node) = graph.nodes.get_mut(&tk) {
+        if let Some(node) = graph.nodes.get_mut(tk.as_ref()) {
             node.direct = true;
         }
     }
@@ -301,17 +334,17 @@ fn resolve_cargo_dep(
     name: &str,
     ver: Option<&str>,
     src: Option<&str>,
-) -> Option<NodeKey> {
+) -> Option<Arc<NodeKey>> {
     let candidates = name_index.candidates(name)?;
     if candidates.len() == 1 {
-        return Some(candidates[0].clone());
+        return Some(Arc::clone(&candidates[0]));
     }
     let expected_source_key = src.map(|s| classify_cargo_source(Some(s)).canonical_key());
     name_index
         .first_match(name, ver, expected_source_key.as_deref())
         .or_else(|| ver.and_then(|v| name_index.first_match(name, Some(v), None)))
         .or_else(|| candidates.first())
-        .cloned()
+        .map(Arc::clone)
 }
 
 fn collect_package_header_lines(content: &str) -> Vec<usize> {
