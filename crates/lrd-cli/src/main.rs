@@ -3,8 +3,11 @@
 mod git;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use lrd_core::audit_lockfile_diff_with_provider;
-use lrd_core::model::{AuditReport, Ecosystem, Severity, Verdict};
+use lrd_core::explain::{
+    build_explain_report, build_rule_reference, render_explain_json, render_explain_terminal,
+    render_rule_reference_terminal, ExplainOptions, DEFAULT_MAX_PATHS,
+};
+use lrd_core::model::{AuditReport, Ecosystem, RuleId, Severity, Verdict};
 use lrd_core::parsers::detect_ecosystem;
 use lrd_core::policy::{PolicyCheckReport, PolicyConfig};
 use lrd_core::replay::{run_selected, ReplaySummary};
@@ -23,10 +26,12 @@ use lrd_core::transparency::{
     parse_c2sp_verifier_key, EvidenceBundleProvider, EvidenceProvider, LiveRegistryEndpoints,
     LiveRegistryProvider, OfflineProvider,
 };
+use lrd_core::{audit_lockfile_diff_with_provider, audit_with_graphs_and_provider};
 use std::fs;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -154,6 +159,49 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = PolicyCheckFormat::Terminal)]
         format: PolicyCheckFormat,
     },
+    /// Explain findings via bounded simple-path ASCII dependency witness trees or inspect a rule catalog entry.
+    Explain {
+        /// Base (old) lockfile path (omit with `--rule` for standalone rule reference).
+        old: Option<PathBuf>,
+        /// Head (new) lockfile path (omit with `--rule` for standalone rule reference).
+        new: Option<PathBuf>,
+        /// Filter explanation to a specific package name.
+        #[arg(long)]
+        package: Option<String>,
+        /// Filter explanation to a specific rule ID (e.g. `LRD-002`, `LRD-013`, `LRD-014`).
+        #[arg(long)]
+        rule: Option<String>,
+        /// Maximum simple witness paths collected per target package (default 8, hard cap 64).
+        #[arg(long, default_value_t = DEFAULT_MAX_PATHS)]
+        max_paths: usize,
+        /// Lockfile ecosystem (defaults to auto-detection from filename/content).
+        #[arg(long, value_enum, default_value_t = EcosystemArg::Auto)]
+        ecosystem: EcosystemArg,
+        /// Optional companion base go.mod file for Go diffs.
+        #[arg(long)]
+        old_go_mod: Option<PathBuf>,
+        /// Optional companion head go.mod file for Go diffs.
+        #[arg(long)]
+        new_go_mod: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ExplainFormat::Terminal)]
+        format: ExplainFormat,
+        /// Optional path to `lockfile-risk-diff.toml` or `.json` policy configuration.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Optional air-gapped evidence bundle directory (`metadata.json` + `archives/`).
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Evaluation reference timestamp (RFC 3339 UTC, e.g. 2026-12-30T12:00:00Z).
+        #[arg(long)]
+        as_of: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ExplainFormat {
+    Terminal,
+    Json,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -465,6 +513,23 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             strict,
             format,
         } => run_policy_check(&policy, as_of.as_deref(), strict, format),
+        Commands::Explain {
+            old,
+            new,
+            package,
+            rule,
+            max_paths,
+            ecosystem,
+            old_go_mod,
+            new_go_mod,
+            format,
+            policy,
+            bundle,
+            as_of,
+        } => run_explain(
+            old, new, package, rule, max_paths, ecosystem, old_go_mod, new_go_mod, format, policy,
+            bundle, as_of,
+        ),
         Commands::Diff {
             old,
             new,
@@ -739,4 +804,117 @@ fn run_policy_check(
     } else {
         ExitCode::from(1)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_explain(
+    old: Option<PathBuf>,
+    new: Option<PathBuf>,
+    package: Option<String>,
+    rule: Option<String>,
+    max_paths: usize,
+    ecosystem: EcosystemArg,
+    old_go_mod: Option<PathBuf>,
+    new_go_mod: Option<PathBuf>,
+    format: ExplainFormat,
+    policy_path: Option<PathBuf>,
+    bundle: Option<PathBuf>,
+    as_of: Option<String>,
+) -> Result<ExitCode, String> {
+    let parsed_rule = match rule {
+        Some(ref r) => Some(RuleId::from_str(r)?),
+        None => None,
+    };
+
+    match (old, new) {
+        (None, None) => {
+            let Some(rule_id) = parsed_rule else {
+                return Err(
+                    "explain requires `<old> <new>` lockfile paths or standalone `--rule <LRD-XXX>`"
+                        .to_string(),
+                );
+            };
+            let rref = build_rule_reference(rule_id);
+            let rendered = match format {
+                ExplainFormat::Terminal => render_rule_reference_terminal(&rref),
+                ExplainFormat::Json => {
+                    serde_json::to_string_pretty(&rref).map_err(|e| e.to_string())?
+                }
+            };
+            println!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        }
+        (Some(old_path), Some(new_path)) => {
+            let old_text = read_input_file(&old_path, MAX_LOCKFILE_INPUT, "a lockfile")?;
+            let new_text = read_input_file(&new_path, MAX_LOCKFILE_INPUT, "a lockfile")?;
+            let eco = match ecosystem {
+                EcosystemArg::Auto => detect_ecosystem(&new_path, &new_text)
+                    .or_else(|_| detect_ecosystem(&old_path, &old_text))
+                    .map_err(|e| e.to_string())?,
+                EcosystemArg::Cargo => Ecosystem::Cargo,
+                EcosystemArg::Uv => Ecosystem::Uv,
+                EcosystemArg::Poetry => Ecosystem::Poetry,
+                EcosystemArg::Pnpm => Ecosystem::Pnpm,
+                EcosystemArg::Npm => Ecosystem::Npm,
+                EcosystemArg::Go => Ecosystem::GoSum,
+            };
+            let old_gomod_txt = match old_go_mod {
+                Some(p) => Some(read_input_file(&p, MAX_LOCKFILE_INPUT, "a go.mod file")?),
+                None => None,
+            };
+            let new_gomod_txt = match new_go_mod {
+                Some(p) => Some(read_input_file(&p, MAX_LOCKFILE_INPUT, "a go.mod file")?),
+                None => None,
+            };
+            let eval_ts = match as_of {
+                Some(ref raw) => parse_rfc3339_utc(raw).map_err(|e| e.to_string())?,
+                None => now_unix_secs(),
+            };
+            let opts = AuditOptions::new(new_path.display().to_string(), eval_ts);
+            let policy = match policy_path {
+                Some(ref p) => {
+                    let raw = read_input_file(p, MAX_CONFIG_INPUT, "a policy file")?;
+                    Some(PolicyConfig::parse_auto(p, &raw).map_err(|e| e.to_string())?)
+                }
+                None => None,
+            };
+            let provider: Box<dyn EvidenceProvider> = match bundle {
+                Some(ref bdir) => {
+                    Box::new(EvidenceBundleProvider::load_dir(bdir).map_err(|e| e.to_string())?)
+                }
+                None => Box::new(OfflineProvider),
+            };
+            let (report, _base_g, head_g, diff) = audit_with_graphs_and_provider(
+                eco,
+                &old_text,
+                &new_text,
+                old_gomod_txt.as_deref(),
+                new_gomod_txt.as_deref(),
+                &opts,
+                provider.as_ref(),
+                policy.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+
+            let explained = build_explain_report(
+                &head_g,
+                &diff,
+                &report,
+                &ExplainOptions {
+                    package_filter: package,
+                    rule_filter: parsed_rule,
+                    max_paths,
+                },
+            );
+            let rendered = match format {
+                ExplainFormat::Terminal => render_explain_terminal(&explained),
+                ExplainFormat::Json => render_explain_json(&explained)?,
+            };
+            println!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => {
+            Err("explain requires both `<old>` and `<new>` lockfile paths when diffing".to_string())
+        }
+    }
 }

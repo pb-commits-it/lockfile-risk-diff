@@ -226,3 +226,71 @@ fn large_typed_npm_and_poetry_parsing_respects_memory_budget() {
         poetry_peak / MIB
     );
 }
+
+#[test]
+fn explain_witness_dense_lattice_respects_memory_budget() {
+    // 64-layer x 2-node diamond lattice (`l0..l63` -> `sink`: 2^64 distinct simple paths at depth 64).
+    let layers = 64usize;
+    let build = |sink_src: &str| {
+        let mut s = String::from("version = 4\n");
+        for l in 0..layers {
+            for side in ["a", "b"] {
+                let deps = if l + 1 < layers {
+                    format!(" \"l{}-a\",\n \"l{}-b\",\n", l + 1, l + 1)
+                } else {
+                    " \"sink\",\n".to_string()
+                };
+                if l == 0 {
+                    // Layer 0 nodes are workspace roots (depth 0).
+                    s.push_str(&format!(
+                        "\n[[package]]\nname = \"l0-{side}\"\nversion = \"0.1.0\"\ndependencies = [\n{deps}]\n"
+                    ));
+                } else {
+                    s.push_str(&format!(
+                        "\n[[package]]\nname = \"l{l}-{side}\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{:064x}\"\ndependencies = [\n{deps}]\n",
+                        l * 2 + usize::from(side == "b")
+                    ));
+                }
+            }
+        }
+        s.push_str(&format!(
+            "\n[[package]]\nname = \"sink\"\nversion = \"1.0.0\"\nsource = \"{sink_src}\"\nchecksum = \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"\n"
+        ));
+        s
+    };
+    let base_s = build("registry+https://github.com/rust-lang/crates.io-index");
+    let head_s =
+        build("git+https://evil.example/sink.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let opts = lrd_core::rules::AuditOptions::new("Cargo.lock", 1_798_632_000);
+    let (report, _b, head_g, diff) = lrd_core::audit_with_graphs_and_provider(
+        Ecosystem::Cargo,
+        &base_s,
+        &head_s,
+        None,
+        None,
+        &opts,
+        &lrd_core::transparency::OfflineProvider,
+        None,
+    )
+    .unwrap();
+
+    let (explained, peak) = peak_bytes(|| {
+        lrd_core::explain::build_explain_report(
+            &head_g,
+            &diff,
+            &report,
+            &lrd_core::explain::ExplainOptions {
+                package_filter: Some("sink".to_string()),
+                rule_filter: None,
+                max_paths: 64,
+            },
+        )
+    });
+    assert_eq!(explained.targets.len(), 1);
+    assert!(explained.targets[0].witness_paths_found > 0);
+    assert!(
+        peak < 24 * MIB,
+        "explain witness lattice peak {} MiB",
+        peak / MIB
+    );
+}

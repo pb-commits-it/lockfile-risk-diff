@@ -6,6 +6,7 @@ pub mod bench;
 pub mod corpus;
 pub mod diff;
 pub mod error;
+pub mod explain;
 pub mod fonts;
 pub(crate) mod json_guard;
 pub mod model;
@@ -21,7 +22,7 @@ pub mod version;
 
 use crate::diff::diff_graphs;
 use crate::error::LrdError;
-use crate::model::{AuditReport, Ecosystem};
+use crate::model::{AuditReport, Ecosystem, GraphDiff, LockfileGraph};
 use crate::parsers::parse_lockfile;
 use crate::policy::PolicyConfig;
 use crate::rules::{
@@ -67,6 +68,32 @@ pub fn audit_lockfile_diff_with_provider(
     provider: &dyn EvidenceProvider,
     policy: Option<&PolicyConfig>,
 ) -> Result<AuditReport, LrdError> {
+    let (report, _, _, _) = audit_with_graphs_and_provider(
+        ecosystem,
+        base_content,
+        head_content,
+        base_go_mod,
+        head_go_mod,
+        opts,
+        provider,
+        policy,
+    )?;
+    Ok(report)
+}
+
+/// Full end-to-end audit returning `(AuditReport, base_graph, head_graph, GraphDiff)` so callers
+/// such as `explain` can build witness trees directly from the audited graphs.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_with_graphs_and_provider(
+    ecosystem: Ecosystem,
+    base_content: &str,
+    head_content: &str,
+    base_go_mod: Option<&str>,
+    head_go_mod: Option<&str>,
+    opts: &AuditOptions,
+    provider: &dyn EvidenceProvider,
+    policy: Option<&PolicyConfig>,
+) -> Result<(AuditReport, LockfileGraph, LockfileGraph, GraphDiff), LrdError> {
     let mut effective_opts = opts.clone();
     effective_opts.transparency_mode = provider.mode();
 
@@ -148,5 +175,5 @@ pub fn audit_lockfile_diff_with_provider(
     let mut report = build_report(&graph_diff, findings, warnings, &effective_opts);
     report.transparency = transparency;
     report.archive_coverage = archive_coverage;
-    Ok(report)
+    Ok((report, base, head, graph_diff))
 }
