@@ -87,10 +87,11 @@ pub fn diff_graphs_with_limits(
 
         if old_list.is_empty() {
             for node in new_list {
-                let (path, depth) = path_for(&intro_paths, node);
+                let (path, path_lines, depth) = path_for(&intro_paths, node);
                 added.push(AddedPackage {
                     node: node.clone(),
                     intro_path: path,
+                    intro_path_lines: path_lines,
                     depth,
                     is_new_name: true,
                 });
@@ -186,10 +187,11 @@ pub fn diff_graphs_with_limits(
                     }
                 }
                 for n in &rem_new[pair_count..] {
-                    let (path, depth) = path_for(&intro_paths, n);
+                    let (path, path_lines, depth) = path_for(&intro_paths, n);
                     added.push(AddedPackage {
                         node: (*n).clone(),
                         intro_path: path,
+                        intro_path_lines: path_lines,
                         depth,
                         is_new_name: false,
                     });
@@ -222,7 +224,7 @@ pub fn diff_graphs_with_limits(
                 );
                 let is_patch_minor =
                     is_patch_or_minor_bump(head.ecosystem, &on.key.version, &nn.key.version);
-                let (path, depth) = path_for(&intro_paths, &nn);
+                let (path, path_lines, depth) = path_for(&intro_paths, &nn);
                 let fanout = count_reachable_new_nodes(
                     &intro_paths,
                     std::slice::from_ref(&nn),
@@ -235,16 +237,18 @@ pub fn diff_graphs_with_limits(
                     new_nodes: vec![nn],
                     direction,
                     intro_path: path,
+                    intro_path_lines: path_lines,
                     depth,
                     transitive_fanout: fanout,
                     is_patch_or_minor: is_patch_minor,
                 });
             }
             for nn in left_new {
-                let (path, depth) = path_for(&intro_paths, &nn);
+                let (path, path_lines, depth) = path_for(&intro_paths, &nn);
                 added.push(AddedPackage {
                     node: nn,
                     intro_path: path,
+                    intro_path_lines: path_lines,
                     depth,
                     is_new_name: false,
                 });
@@ -256,10 +260,11 @@ pub fn diff_graphs_with_limits(
             // Existing version stayed intact while an additional version of the same crate/package
             // was added (e.g. multi-version `syn 1.x` added alongside `syn 2.x`).
             for nn in unmatched_new {
-                let (path, depth) = path_for(&intro_paths, &nn);
+                let (path, path_lines, depth) = path_for(&intro_paths, &nn);
                 added.push(AddedPackage {
                     node: nn,
                     intro_path: path,
+                    intro_path_lines: path_lines,
                     depth,
                     is_new_name: false,
                 });
@@ -792,10 +797,11 @@ fn apply_go_selection_changes(
                     }
                     dead_updated.kill(i);
                     for x in u.new_nodes.iter().filter(|x| x.key != nn.key) {
-                        let (path, depth) = path_for(intro_paths, x);
+                        let (path, path_lines, depth) = path_for(intro_paths, x);
                         delta.added.push(AddedPackage {
                             node: x.clone(),
                             intro_path: path,
+                            intro_path_lines: path_lines,
                             depth,
                             is_new_name: false,
                         });
@@ -828,7 +834,7 @@ fn apply_go_selection_changes(
                 );
                 let is_patch_or_minor =
                     is_patch_or_minor_bump(head.ecosystem, &on.key.version, &nn.key.version);
-                let (path, depth) = path_for(intro_paths, nn);
+                let (path, path_lines, depth) = path_for(intro_paths, nn);
                 let transitive_fanout = count_reachable_new_nodes(
                     intro_paths,
                     std::slice::from_ref(nn),
@@ -841,6 +847,7 @@ fn apply_go_selection_changes(
                     new_nodes: vec![nn.clone()],
                     direction,
                     intro_path: path,
+                    intro_path_lines: path_lines,
                     depth,
                     transitive_fanout,
                     is_patch_or_minor,
@@ -866,10 +873,11 @@ fn apply_go_selection_changes(
                         && delta.updated[i].new_nodes.iter().any(|x| x.key == nn.key)
                 });
                 if !reported {
-                    let (path, depth) = path_for(intro_paths, nn);
+                    let (path, path_lines, depth) = path_for(intro_paths, nn);
                     delta.added.push(AddedPackage {
                         node: nn.clone(),
                         intro_path: path,
+                        intro_path_lines: path_lines,
                         depth,
                         is_new_name: false,
                     });
@@ -1060,7 +1068,7 @@ fn check_in_place_mutation(
         return None;
     }
 
-    let (path, depth) = path_for(intro_paths, new_node);
+    let (path, path_lines, depth) = path_for(intro_paths, new_node);
     Some(MutatedPackage {
         old_node: old_node.clone(),
         new_node: new_node.clone(),
@@ -1069,6 +1077,7 @@ fn check_in_place_mutation(
         source_changed,
         deps_changed,
         intro_path: path,
+        intro_path_lines: path_lines,
         depth,
     })
 }
@@ -1335,40 +1344,54 @@ impl<'g> PathIndex<'g> {
         }
     }
 
-    /// Labels from `si` up `count` states (or to the root), in root-to-leaf order.
-    fn labels_up(&self, si: usize, count: usize) -> Vec<String> {
-        let mut out = Vec::with_capacity(count.min(self.states[si].depth + 1));
+    /// Labels and optional 1-based lockfile line numbers from `si` up `count` states
+    /// (or to the root), in root-to-leaf order.
+    fn labels_and_lines_up(&self, si: usize, count: usize) -> (Vec<String>, Vec<Option<usize>>) {
+        let cap = count.min(self.states[si].depth + 1);
+        let mut labels = Vec::with_capacity(cap);
+        let mut lines = Vec::with_capacity(cap);
         let mut cur = Some(si);
         while let Some(c) = cur {
-            if out.len() == count {
+            if labels.len() == count {
                 break;
             }
-            out.push(self.label(c));
+            labels.push(self.label(c));
+            lines.push(
+                self.graph
+                    .nodes
+                    .get(self.states[c].key)
+                    .and_then(|n| n.line),
+            );
             cur = self.states[c].parent;
         }
-        out.reverse();
-        out
+        labels.reverse();
+        lines.reverse();
+        (labels, lines)
     }
 }
 
-/// Shortest introduction path and depth for `node`. A package no root reaches gets an empty
-/// path (reachability unknown) rather than a fabricated one.
-fn path_for(paths: &PathIndex<'_>, node: &PackageNode) -> (Vec<String>, usize) {
+/// Shortest introduction path, per-hop lockfile line numbers, and depth for `node`. A package no
+/// root reaches gets empty vectors (reachability unknown) rather than a fabricated path.
+fn path_for(paths: &PathIndex<'_>, node: &PackageNode) -> (Vec<String>, Vec<Option<usize>>, usize) {
     let Some(&si) = paths.first.get(&node.key) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     };
     let depth = paths.states[si].depth;
     let hops = depth + 1;
     if hops <= MAX_INTRO_PATH_HOPS {
-        return (paths.labels_up(si, hops), depth);
+        let (labels, lines) = paths.labels_and_lines_up(si, hops);
+        return (labels, lines, depth);
     }
-    let mut path = paths.labels_up(paths.states[si].anchor, INTRO_PATH_HEAD);
+    let (mut path, mut lines) = paths.labels_and_lines_up(paths.states[si].anchor, INTRO_PATH_HEAD);
     path.push(format!(
         "... ({} intermediate packages omitted) ...",
         hops - INTRO_PATH_HEAD - INTRO_PATH_TAIL
     ));
-    path.extend(paths.labels_up(si, INTRO_PATH_TAIL));
-    (path, depth)
+    lines.push(None);
+    let (tail_labels, tail_lines) = paths.labels_and_lines_up(si, INTRO_PATH_TAIL);
+    path.extend(tail_labels);
+    lines.extend(tail_lines);
+    (path, lines, depth)
 }
 
 /// `name@version` (or `name` when the version is empty) as an introduction-path element of at

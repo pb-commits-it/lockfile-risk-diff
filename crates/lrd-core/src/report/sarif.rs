@@ -1,7 +1,9 @@
 //! SARIF 2.1.0 renderer for code-scanning dashboards.
 
-use crate::model::{AuditReport, RuleId, Severity};
+use crate::model::{AuditReport, BlastRadius, RuleId, Severity};
+use crate::report::purl::build_purl;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 const INFORMATION_URI: &str = "https://github.com/pb-commits-it/lockfile-risk-diff";
@@ -76,12 +78,53 @@ fn rule_descriptor(rule: RuleId) -> Value {
     })
 }
 
-/// Render one or more audit reports as a single SARIF 2.1.0 log (one run, all results).
+/// Render one or more audit reports as a single SARIF 2.1.0 log (one run, all results,
+/// per-hop `codeFlows`, and deterministic `invocations`).
 pub fn render_sarif(reports: &[AuditReport]) -> Result<String, serde_json::Error> {
     let rules: Vec<Value> = RuleId::ALL.iter().map(|r| rule_descriptor(*r)).collect();
     let mut results = Vec::new();
+    let mut notifications = Vec::new();
+
+    let end_time_utc = reports
+        .iter()
+        .map(|r| r.evaluated_at.as_str())
+        .max()
+        .unwrap_or("1970-01-01T00:00:00Z");
+
     for report in reports {
         let default_uri = sarif_artifact_uri(&report.lockfile_path);
+
+        for w in &report.warnings {
+            notifications.push(json!({
+                "level": "warning",
+                "message": { "text": w },
+            }));
+        }
+
+        let blast_by_pkg: HashMap<(&str, &str), &BlastRadius> = report
+            .package_risks
+            .iter()
+            .filter_map(|p| {
+                p.blast_radius
+                    .as_ref()
+                    .map(|br| ((p.name.as_str(), p.version.as_str()), br))
+            })
+            .collect();
+
+        let purl_by_pkg: HashMap<(&str, &str), String> = report
+            .sbom_delta
+            .as_ref()
+            .map(|delta| {
+                let mut m = HashMap::new();
+                for d in &delta.packages {
+                    if let Some(p) = build_purl(d.ecosystem, &d.name, &d.version, &d.source) {
+                        m.entry((d.name.as_str(), d.version.as_str())).or_insert(p);
+                    }
+                }
+                m
+            })
+            .unwrap_or_default();
+
         for f in &report.findings {
             let uri = f
                 .lockfile_path
@@ -95,6 +138,27 @@ pub fn render_sarif(reports: &[AuditReport]) -> Result<String, serde_json::Error
                 .iter()
                 .position(|r| *r == f.rule_id)
                 .unwrap_or(0);
+
+            let mut props = json!({
+                "severity": f.severity.as_str(),
+                "security-severity": security_severity(f.severity),
+                "ecosystem": f.ecosystem.as_str(),
+                "package": f.package_name,
+                "version": f.package_version,
+                "evidence": f.evidence,
+                "introPath": f.intro_path,
+            });
+            if let Some(purl) =
+                purl_by_pkg.get(&(f.package_name.as_str(), f.package_version.as_str()))
+            {
+                props["purl"] = json!(purl);
+            }
+            if let Some(br) =
+                blast_by_pkg.get(&(f.package_name.as_str(), f.package_version.as_str()))
+            {
+                props["blastRadius"] = json!(br);
+            }
+
             let mut result = json!({
                 "ruleId": f.rule_id.code(),
                 "ruleIndex": rule_index,
@@ -118,16 +182,48 @@ pub fn render_sarif(reports: &[AuditReport]) -> Result<String, serde_json::Error
                         f.package_version
                     )
                 },
-                "properties": {
-                    "severity": f.severity.as_str(),
-                    "security-severity": security_severity(f.severity),
-                    "ecosystem": f.ecosystem.as_str(),
-                    "package": f.package_name,
-                    "version": f.package_version,
-                    "evidence": f.evidence,
-                    "introPath": f.intro_path,
-                },
+                "properties": props,
             });
+
+            if !f.intro_path.is_empty() {
+                let hop_count = f.intro_path.len();
+                let locations: Vec<Value> = f
+                    .intro_path
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, label)| {
+                        let hop_line = f
+                            .intro_path_lines
+                            .get(idx)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(1)
+                            .max(1);
+                        let importance = if idx == 0 || idx + 1 == hop_count {
+                            "essential"
+                        } else {
+                            "important"
+                        };
+                        json!({
+                            "location": {
+                                "physicalLocation": {
+                                    "artifactLocation": { "uri": uri },
+                                    "region": { "startLine": hop_line },
+                                },
+                                "message": { "text": format!("hop {idx}: {label}") },
+                            },
+                            "nestingLevel": idx,
+                            "importance": importance,
+                        })
+                    })
+                    .collect();
+                result["codeFlows"] = json!([{
+                    "threadFlows": [{
+                        "locations": locations,
+                    }]
+                }]);
+            }
+
             if f.suppressed {
                 result["suppressions"] = json!([{
                     "kind": "external",
@@ -137,6 +233,15 @@ pub fn render_sarif(reports: &[AuditReport]) -> Result<String, serde_json::Error
             results.push(result);
         }
     }
+
+    let mut invocation = json!({
+        "executionSuccessful": true,
+        "endTimeUtc": end_time_utc,
+    });
+    if !notifications.is_empty() {
+        invocation["toolExecutionNotifications"] = json!(notifications);
+    }
+
     let log = json!({
         "$schema": SARIF_SCHEMA,
         "version": "2.1.0",
@@ -151,6 +256,7 @@ pub fn render_sarif(reports: &[AuditReport]) -> Result<String, serde_json::Error
                 }
             },
             "columnKind": "unicodeCodePoints",
+            "invocations": [invocation],
             "results": results,
         }]
     });
@@ -160,6 +266,9 @@ pub fn render_sarif(reports: &[AuditReport]) -> Result<String, serde_json::Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit_lockfile_diff;
+    use crate::model::Ecosystem;
+    use crate::rules::AuditOptions;
 
     #[test]
     fn artifact_uris_are_relative_posix() {
@@ -179,5 +288,53 @@ mod tests {
         assert_eq!(sarif_level(Severity::Critical), "error");
         assert_eq!(sarif_level(Severity::Medium), "warning");
         assert_eq!(sarif_level(Severity::Low), "note");
+    }
+
+    #[test]
+    fn sarif_emits_code_flows_with_lockfile_hop_lines_and_deterministic_invocations() {
+        let base = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"mid\"]\n\n[[package]]\nname = \"mid\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n";
+        let head = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"mid\"]\n\n[[package]]\nname = \"mid\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\ndependencies = [\"evil\"]\n\n[[package]]\nname = \"evil\"\nversion = \"1.0.0\"\nsource = \"git+https://evil.example/evil.git#deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\"\n";
+
+        let report = audit_lockfile_diff(
+            Ecosystem::Cargo,
+            base,
+            head,
+            None,
+            None,
+            &AuditOptions::new("Cargo.lock", 1_798_632_000),
+        )
+        .unwrap();
+        let raw = render_sarif(&[report]).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let run = &v["runs"][0];
+        assert_eq!(run["invocations"][0]["executionSuccessful"], true);
+        assert_eq!(run["invocations"][0]["endTimeUtc"], "2026-12-30T12:00:00Z");
+
+        let res = &run["results"][0];
+        let locs = res["codeFlows"][0]["threadFlows"][0]["locations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(locs.len(), 3);
+        assert_eq!(locs[0]["importance"], "essential");
+        assert_eq!(locs[1]["importance"], "important");
+        assert_eq!(locs[2]["importance"], "essential");
+        // Line numbers strictly correspond to the [[package]] header lines in `head` (3, 8, 15).
+        assert_eq!(
+            locs[0]["location"]["physicalLocation"]["region"]["startLine"],
+            3
+        );
+        assert_eq!(
+            locs[1]["location"]["physicalLocation"]["region"]["startLine"],
+            8
+        );
+        assert_eq!(
+            locs[2]["location"]["physicalLocation"]["region"]["startLine"],
+            15
+        );
+        assert!(res["properties"]["purl"]
+            .as_str()
+            .unwrap()
+            .contains("vcs_url="));
+        assert!(res["properties"]["blastRadius"].is_object());
     }
 }

@@ -421,52 +421,54 @@ impl PolicyConfig {
         }
         let mut findings = Vec::new();
 
-        let mut inspect_node = |node: &PackageNode, intro_path: &[String]| {
-            for rule in &self.denylist {
-                if !deny_rule_matches(rule, node) {
-                    continue;
+        let mut inspect_node =
+            |node: &PackageNode, intro_path: &[String], intro_path_lines: &[Option<usize>]| {
+                for rule in &self.denylist {
+                    if !deny_rule_matches(rule, node) {
+                        continue;
+                    }
+                    let sev = rule
+                        .severity
+                        .as_deref()
+                        .and_then(|s| Severity::from_str(s).ok())
+                        .unwrap_or(Severity::Critical);
+                    let weight = synced_weight_for_severity(RuleId::Lrd013.default_weight(), sev);
+                    findings.push(Finding {
+                        rule_id: RuleId::Lrd013,
+                        severity: sev,
+                        weight,
+                        ecosystem: node.key.ecosystem,
+                        package_name: node.key.name.clone(),
+                        package_version: node.key.version.clone(),
+                        summary: format!(
+                            "Policy denylist violation on {}@{}: {}",
+                            node.key.name, node.key.version, rule.reason
+                        ),
+                        evidence: vec![
+                            format!("source: {}", node.source.describe()),
+                            format!("denylist reason: {}", rule.reason),
+                        ],
+                        intro_path: intro_path.to_vec(),
+                        intro_path_lines: intro_path_lines.to_vec(),
+                        line: node.line,
+                        lockfile_path: lockfile_path.clone(),
+                        suppressed: false,
+                        suppression_reason: None,
+                        non_suppressible: true,
+                    });
                 }
-                let sev = rule
-                    .severity
-                    .as_deref()
-                    .and_then(|s| Severity::from_str(s).ok())
-                    .unwrap_or(Severity::Critical);
-                let weight = synced_weight_for_severity(RuleId::Lrd013.default_weight(), sev);
-                findings.push(Finding {
-                    rule_id: RuleId::Lrd013,
-                    severity: sev,
-                    weight,
-                    ecosystem: node.key.ecosystem,
-                    package_name: node.key.name.clone(),
-                    package_version: node.key.version.clone(),
-                    summary: format!(
-                        "Policy denylist violation on {}@{}: {}",
-                        node.key.name, node.key.version, rule.reason
-                    ),
-                    evidence: vec![
-                        format!("source: {}", node.source.describe()),
-                        format!("denylist reason: {}", rule.reason),
-                    ],
-                    intro_path: intro_path.to_vec(),
-                    line: node.line,
-                    lockfile_path: lockfile_path.clone(),
-                    suppressed: false,
-                    suppression_reason: None,
-                    non_suppressible: true,
-                });
-            }
-        };
+            };
 
         for a in &diff.added {
-            inspect_node(&a.node, &a.intro_path);
+            inspect_node(&a.node, &a.intro_path, &a.intro_path_lines);
         }
         for u in &diff.updated {
             for nn in &u.new_nodes {
-                inspect_node(nn, &u.intro_path);
+                inspect_node(nn, &u.intro_path, &u.intro_path_lines);
             }
         }
         for m in &diff.mutated_in_place {
-            inspect_node(&m.new_node, &m.intro_path);
+            inspect_node(&m.new_node, &m.intro_path, &m.intro_path_lines);
         }
 
         findings
@@ -651,6 +653,7 @@ impl PolicyConfig {
                             format!("evaluated_at: {}", format_rfc3339_utc(evaluated_at_unix)),
                         ],
                         intro_path: Vec::new(),
+                        intro_path_lines: Vec::new(),
                         line: None,
                         lockfile_path: lockfile_path.cloned(),
                         suppressed: false,
@@ -687,6 +690,7 @@ impl PolicyConfig {
                         ),
                         evidence: vec![msg],
                         intro_path: Vec::new(),
+                        intro_path_lines: Vec::new(),
                         line: None,
                         lockfile_path: lockfile_path.cloned(),
                         suppressed: false,
@@ -1055,6 +1059,7 @@ expires = "next-tuesday"
             summary: "s".to_string(),
             evidence: Vec::new(),
             intro_path: Vec::new(),
+            intro_path_lines: Vec::new(),
             line: None,
             lockfile_path: None,
             suppressed: false,

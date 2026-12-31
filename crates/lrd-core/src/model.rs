@@ -414,6 +414,8 @@ pub struct ChecksumMutation {
 pub struct AddedPackage {
     pub node: PackageNode,
     pub intro_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intro_path_lines: Vec<Option<usize>>,
     pub depth: usize,
     pub is_new_name: bool,
 }
@@ -430,6 +432,8 @@ pub struct UpdatedPackage {
     pub new_nodes: Vec<PackageNode>,
     pub direction: VersionDirection,
     pub intro_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intro_path_lines: Vec<Option<usize>>,
     pub depth: usize,
     pub transitive_fanout: usize,
     pub is_patch_or_minor: bool,
@@ -446,6 +450,8 @@ pub struct MutatedPackage {
     pub source_changed: bool,
     pub deps_changed: bool,
     pub intro_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intro_path_lines: Vec<Option<usize>>,
     pub depth: usize,
 }
 
@@ -742,6 +748,8 @@ pub struct Finding {
     pub summary: String,
     pub evidence: Vec<String>,
     pub intro_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intro_path_lines: Vec<Option<usize>>,
     pub line: Option<usize>,
     pub lockfile_path: Option<String>,
     pub suppressed: bool,
@@ -781,6 +789,57 @@ impl Verdict {
     }
 }
 
+/// Change category recorded for an SBOM delta package entry.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaChangeKind {
+    Added,
+    Removed,
+    Updated,
+    Mutated,
+}
+
+impl DeltaChangeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Removed => "removed",
+            Self::Updated => "updated",
+            Self::Mutated => "mutated",
+        }
+    }
+}
+
+/// Deterministic package delta entry exported into CycloneDX 1.5 and SPDX 2.3 SBOM deltas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageDelta {
+    pub lockfile_path: String,
+    pub ecosystem: Ecosystem,
+    pub registry_family: RegistryFamily,
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_version: Option<String>,
+    pub source_key: String,
+    pub source: PackageSource,
+    pub change: DeltaChangeKind,
+    pub direct: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checksums: Vec<ArtifactChecksum>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intro_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<BlastRadius>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_ids: Vec<RuleId>,
+}
+
+/// Structured SBOM delta payload attached to an `AuditReport`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SbomDelta {
+    pub packages: Vec<PackageDelta>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
     pub schema_version: String,
@@ -806,6 +865,9 @@ pub struct AuditReport {
     /// Coverage of archive inspection over the locked artifacts of the inspected packages.
     #[serde(default)]
     pub archive_coverage: ArchiveCoverage,
+    /// Deterministic package-level delta used by CycloneDX 1.5, SPDX 2.3, and SARIF 2.1.0 exporters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbom_delta: Option<SbomDelta>,
 }
 
 /// How many locked artifacts (wheels, sdists, crates, tarballs, module zips) of the added,

@@ -1,7 +1,10 @@
+pub mod cyclonedx;
 pub mod html;
 pub mod json;
 pub mod markdown;
+pub mod purl;
 pub mod sarif;
+pub mod spdx;
 pub mod terminal;
 
 use crate::model::{AuditReport, Ecosystem, GoSelectionChange, Severity};
@@ -134,6 +137,7 @@ pub(crate) mod test_support {
             summary: summary.to_string(),
             evidence: Vec::new(),
             intro_path: Vec::new(),
+            intro_path_lines: Vec::new(),
             line: None,
             lockfile_path: None,
             suppressed: false,
@@ -206,6 +210,7 @@ pub(crate) mod test_support {
             transparency: TransparencyReport::default(),
             go_requirement_changes: Vec::new(),
             archive_coverage: crate::model::ArchiveCoverage::default(),
+            sbom_delta: None,
         }
     }
 }

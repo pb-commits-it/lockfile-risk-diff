@@ -9,10 +9,12 @@ use lrd_core::parsers::detect_ecosystem;
 use lrd_core::policy::{PolicyCheckReport, PolicyConfig};
 use lrd_core::replay::{run_selected, ReplaySummary};
 use lrd_core::report::{
+    cyclonedx::render_cyclonedx,
     html::render_html,
     json::render_json,
     markdown::render_markdown,
     sarif::render_sarif,
+    spdx::render_spdx,
     terminal::{render_terminal, sanitize_terminal_text},
 };
 use lrd_core::rules::AuditOptions;
@@ -186,6 +188,8 @@ enum OutputFormat {
     Markdown,
     Sarif,
     Html,
+    Cyclonedx,
+    Spdx,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -333,6 +337,8 @@ fn render_reports(
         OutputFormat::Markdown => render_markdown(reports),
         OutputFormat::Sarif => render_sarif(reports).map_err(|e| e.to_string())?,
         OutputFormat::Html => render_html(reports).map_err(|e| e.to_string())?,
+        OutputFormat::Cyclonedx => render_cyclonedx(reports)?,
+        OutputFormat::Spdx => render_spdx(reports)?,
     })
 }
 

@@ -389,6 +389,7 @@ pub fn evaluate_structural_rules(diff: &GraphDiff, opts: &AuditOptions) -> Vec<F
             summary: format!("go.mod replace directive {action}: {}", r.describe()),
             evidence,
             intro_path: vec![r.old_path.clone()],
+            intro_path_lines: vec![None],
             line: None,
             lockfile_path: lf.clone(),
             suppressed: false,
@@ -2064,6 +2065,7 @@ pub fn make_finding(
         summary,
         evidence,
         intro_path: intro_path.to_vec(),
+        intro_path_lines: Vec::new(),
         line: node.line,
         lockfile_path: lockfile_path.clone(),
         suppressed: false,
@@ -2183,6 +2185,187 @@ pub fn build_report(
         _ => Verdict::Pass,
     };
 
+    // Propagate per-hop `intro_path_lines` from the diff onto findings whose `intro_path`
+    // matches a changed head package so SARIF `codeFlows` carry exact lockfile line numbers.
+    type HopPathKey<'a> = (&'a str, &'a str, &'a [String]);
+    type HopLines<'a> = &'a [Option<usize>];
+    let mut hop_lines_by_path: HashMap<HopPathKey<'_>, HopLines<'_>> = HashMap::new();
+    let mut hop_lines_by_pkg: HashMap<(&str, &str), HopLines<'_>> = HashMap::new();
+    for a in &diff.added {
+        if !a.intro_path_lines.is_empty() {
+            hop_lines_by_path.insert(
+                (
+                    a.node.key.name.as_str(),
+                    a.node.key.version.as_str(),
+                    a.intro_path.as_slice(),
+                ),
+                a.intro_path_lines.as_slice(),
+            );
+            hop_lines_by_pkg
+                .entry((a.node.key.name.as_str(), a.node.key.version.as_str()))
+                .or_insert(a.intro_path_lines.as_slice());
+        }
+    }
+    for u in &diff.updated {
+        if !u.intro_path_lines.is_empty() {
+            for nn in &u.new_nodes {
+                hop_lines_by_path.insert(
+                    (
+                        nn.key.name.as_str(),
+                        nn.key.version.as_str(),
+                        u.intro_path.as_slice(),
+                    ),
+                    u.intro_path_lines.as_slice(),
+                );
+                hop_lines_by_pkg
+                    .entry((nn.key.name.as_str(), nn.key.version.as_str()))
+                    .or_insert(u.intro_path_lines.as_slice());
+            }
+        }
+    }
+    for m in &diff.mutated_in_place {
+        if !m.intro_path_lines.is_empty() {
+            hop_lines_by_path.insert(
+                (
+                    m.new_node.key.name.as_str(),
+                    m.new_node.key.version.as_str(),
+                    m.intro_path.as_slice(),
+                ),
+                m.intro_path_lines.as_slice(),
+            );
+            hop_lines_by_pkg
+                .entry((
+                    m.new_node.key.name.as_str(),
+                    m.new_node.key.version.as_str(),
+                ))
+                .or_insert(m.intro_path_lines.as_slice());
+        }
+    }
+    for f in &mut findings {
+        if f.intro_path_lines.is_empty() && !f.intro_path.is_empty() {
+            if let Some(lines) = hop_lines_by_path
+                .get(&(
+                    f.package_name.as_str(),
+                    f.package_version.as_str(),
+                    f.intro_path.as_slice(),
+                ))
+                .or_else(|| {
+                    hop_lines_by_pkg.get(&(f.package_name.as_str(), f.package_version.as_str()))
+                })
+            {
+                if lines.len() == f.intro_path.len() {
+                    f.intro_path_lines = lines.to_vec();
+                }
+            }
+        }
+    }
+
+    // Index active rule IDs per `(package_name, package_version)` for SBOM delta annotations.
+    let mut rules_by_pkg: HashMap<(&str, &str), Vec<RuleId>> = HashMap::new();
+    for f in findings.iter().filter(|f| !f.suppressed) {
+        let list = rules_by_pkg
+            .entry((f.package_name.as_str(), f.package_version.as_str()))
+            .or_default();
+        if !list.contains(&f.rule_id) {
+            list.push(f.rule_id);
+        }
+    }
+    for list in rules_by_pkg.values_mut() {
+        list.sort();
+    }
+
+    // Assemble deterministic `SbomDelta` sorted by the total 6-tuple
+    // `(lockfile_path, registry_family, name, version, source_key, change)`.
+    let mut delta_packages: Vec<crate::model::PackageDelta> = Vec::new();
+    let push_delta = |out: &mut Vec<crate::model::PackageDelta>,
+                      node: &PackageNode,
+                      change: crate::model::DeltaChangeKind,
+                      old_version: Option<String>,
+                      intro_path: &[String]| {
+        let rule_ids = rules_by_pkg
+            .get(&(node.key.name.as_str(), node.key.version.as_str()))
+            .cloned()
+            .unwrap_or_default();
+        let blast_radius = diff.blast_radii.get(&node.key).cloned();
+        out.push(crate::model::PackageDelta {
+            lockfile_path: opts.lockfile_path.clone(),
+            ecosystem: node.key.ecosystem,
+            registry_family: node.key.ecosystem.registry_family(),
+            name: node.key.name.clone(),
+            version: node.key.version.clone(),
+            old_version,
+            source_key: node.key.source_key.clone(),
+            source: node.source.clone(),
+            change,
+            direct: node.direct,
+            checksums: node.checksums.values().cloned().collect(),
+            intro_path: intro_path.to_vec(),
+            blast_radius,
+            rule_ids,
+        });
+    };
+    for a in &diff.added {
+        push_delta(
+            &mut delta_packages,
+            &a.node,
+            crate::model::DeltaChangeKind::Added,
+            None,
+            &a.intro_path,
+        );
+    }
+    for u in &diff.updated {
+        let old_ver = if u.old_nodes.is_empty() {
+            None
+        } else {
+            Some(
+                u.old_nodes
+                    .iter()
+                    .map(|n| n.key.version.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
+        for nn in &u.new_nodes {
+            push_delta(
+                &mut delta_packages,
+                nn,
+                crate::model::DeltaChangeKind::Updated,
+                old_ver.clone(),
+                &u.intro_path,
+            );
+        }
+    }
+    for m in &diff.mutated_in_place {
+        push_delta(
+            &mut delta_packages,
+            &m.new_node,
+            crate::model::DeltaChangeKind::Mutated,
+            Some(m.old_node.key.version.clone()),
+            &m.intro_path,
+        );
+    }
+    for r in &diff.removed {
+        push_delta(
+            &mut delta_packages,
+            &r.node,
+            crate::model::DeltaChangeKind::Removed,
+            None,
+            &[],
+        );
+    }
+    delta_packages.sort_by(|a, b| {
+        a.lockfile_path
+            .cmp(&b.lockfile_path)
+            .then_with(|| a.registry_family.cmp(&b.registry_family))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.source_key.cmp(&b.source_key))
+            .then_with(|| a.change.cmp(&b.change))
+    });
+    let sbom_delta = Some(crate::model::SbomDelta {
+        packages: delta_packages,
+    });
+
     AuditReport {
         schema_version: "1.0".to_string(),
         ecosystem: diff.ecosystem,
@@ -2200,6 +2383,7 @@ pub fn build_report(
         transparency: TransparencyReport::default(),
         go_requirement_changes: diff.go_selection_changes.clone(),
         archive_coverage: ArchiveCoverage::default(),
+        sbom_delta,
     }
 }
 
