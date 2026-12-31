@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "source_tree_clean": true,
   "host": {
     "cpu": "8-core x86_64 Linux CPU",
@@ -7,25 +7,25 @@
   },
   "command": "scripts/measure.sh (lockfile-risk-diff replay --format json; lockfile-risk-diff bench --iterations 30 --json)",
   "replay": {
-    "attack_total": 25,
-    "attack_detected": 25,
-    "benign_total": 10,
+    "attack_total": 29,
+    "attack_detected": 29,
+    "benign_total": 12,
     "benign_high_or_worse": 0,
-    "late_review_8d_blocked": 23,
+    "late_review_8d_blocked": 27,
     "runs": 30,
-    "audit_us_median": 10806,
-    "audit_us_p95": 13356,
-    "wall_us_median": 14947,
+    "audit_us_median": 13541,
+    "audit_us_p95": 32040,
+    "wall_us_median": 18077,
     "by_ecosystem": {
       "npm": {
-        "attacks": 10,
-        "detected": 10,
-        "benign": 3
+        "attacks": 12,
+        "detected": 12,
+        "benign": 4
       },
       "PyPI": {
-        "attacks": 7,
-        "detected": 7,
-        "benign": 2
+        "attacks": 9,
+        "detected": 9,
+        "benign": 3
       },
       "crates.io": {
         "attacks": 5,
@@ -51,23 +51,76 @@
       "injected_detected": true,
       "latency": {
         "iterations": 30,
-        "min_us": 16005,
-        "p50_us": 18274,
-        "p95_us": 28488,
-        "max_us": 28720
+        "min_us": 13881,
+        "p50_us": 37627,
+        "p95_us": 78022,
+        "max_us": 78938
+      }
+    },
+    "large_cargo_diff": {
+      "ecosystem": "cargo",
+      "base_lines": 11510,
+      "head_lines": 11516,
+      "base_packages": 1500,
+      "head_packages": 1501,
+      "injected_rules_fired": [
+        "LRD-002"
+      ],
+      "injected_detected": true,
+      "max_blast_radius": 31,
+      "latency": {
+        "iterations": 30,
+        "min_us": 41020,
+        "p50_us": 50292,
+        "p95_us": 99136,
+        "max_us": 115943
+      },
+      "explain_latency": {
+        "iterations": 30,
+        "min_us": 1166,
+        "p50_us": 1408,
+        "p95_us": 1958,
+        "max_us": 2464
+      }
+    },
+    "large_npm_diff": {
+      "ecosystem": "npm",
+      "base_lines": 8012,
+      "head_lines": 8018,
+      "base_packages": 1500,
+      "head_packages": 1501,
+      "injected_rules_fired": [
+        "LRD-002",
+        "LRD-003"
+      ],
+      "injected_detected": true,
+      "max_blast_radius": 32,
+      "latency": {
+        "iterations": 30,
+        "min_us": 16274,
+        "p50_us": 45344,
+        "p95_us": 95594,
+        "max_us": 99300
+      },
+      "explain_latency": {
+        "iterations": 30,
+        "min_us": 500,
+        "p50_us": 1386,
+        "p95_us": 4972,
+        "max_us": 5649
       }
     },
     "typosquat": {
       "corpus_size": 242,
       "candidates": 1000,
-      "flagged": 254,
-      "index_build_us": 158,
+      "flagged": 269,
+      "index_build_us": 184,
       "screen": {
         "iterations": 30,
-        "min_us": 3903,
-        "p50_us": 4414,
-        "p95_us": 7030,
-        "max_us": 7036
+        "min_us": 3863,
+        "p50_us": 7534,
+        "p95_us": 11229,
+        "max_us": 13076
       }
     },
     "archive_bomb": {
@@ -78,10 +131,10 @@
       "error": "unsafe archive rejected: decompression bomb: more than 268435456 expanded bytes from 326005 compressed bytes (ratio >= 823:1)",
       "reject": {
         "iterations": 5,
-        "min_us": 17444,
-        "p50_us": 18418,
-        "p95_us": 20316,
-        "max_us": 20316
+        "min_us": 18163,
+        "p50_us": 19628,
+        "p95_us": 21390,
+        "max_us": 21390
       }
     }
   }

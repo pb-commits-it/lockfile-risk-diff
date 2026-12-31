@@ -27,16 +27,16 @@ fn replay_json() -> (Option<i32>, Value) {
 fn replay_json_reports_full_attack_recall_and_no_benign_false_positives() {
     let (code, summary) = replay_json();
 
-    assert_eq!(summary["attack_total"], 25, "summary: {summary}");
-    assert_eq!(summary["attack_passed"], 25, "summary: {summary}");
-    assert_eq!(summary["benign_total"], 10, "summary: {summary}");
-    assert_eq!(summary["benign_passed"], 10, "summary: {summary}");
+    assert_eq!(summary["attack_total"], 29, "summary: {summary}");
+    assert_eq!(summary["attack_passed"], 29, "summary: {summary}");
+    assert_eq!(summary["benign_total"], 12, "summary: {summary}");
+    assert_eq!(summary["benign_passed"], 12, "summary: {summary}");
     assert_eq!(summary["benign_high_false_positives"], 0);
     assert_eq!(summary["all_passed"], true);
     assert_eq!(code, Some(0), "all cases passing must exit 0");
 
     let cases = summary["cases"].as_array().expect("cases array");
-    assert_eq!(cases.len(), 35);
+    assert_eq!(cases.len(), 41);
 
     let mut ids = HashSet::new();
     let mut attacks = 0;
@@ -84,7 +84,7 @@ fn replay_json_reports_full_attack_recall_and_no_benign_false_positives() {
             other => panic!("{id}: unexpected kind {other:?}"),
         }
     }
-    assert_eq!((attacks, benign), (25, 10));
+    assert_eq!((attacks, benign), (29, 12));
 }
 
 #[test]

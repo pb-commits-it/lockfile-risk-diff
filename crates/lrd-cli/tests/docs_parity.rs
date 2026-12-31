@@ -123,7 +123,52 @@ fn readme_and_plates_match_measured_results() {
                 &["bench", "archive_bomb", "reject", "p50_us"]
             ))
         ),
+        format!(
+            "**{}** / {}",
+            fmt_ms(num(
+                &results,
+                &["bench", "large_cargo_diff", "latency", "p50_us"]
+            )),
+            fmt_ms(num(
+                &results,
+                &["bench", "large_cargo_diff", "latency", "p95_us"]
+            ))
+        ),
+        format!(
+            "**{}** / {}",
+            fmt_ms(num(
+                &results,
+                &["bench", "large_npm_diff", "latency", "p50_us"]
+            )),
+            fmt_ms(num(
+                &results,
+                &["bench", "large_npm_diff", "latency", "p95_us"]
+            ))
+        ),
     ];
+
+    for key in ["large_cargo_diff", "large_npm_diff"] {
+        let b = &results["bench"][key];
+        assert_eq!(
+            b["base_packages"].as_u64(),
+            Some(1500),
+            "{key} base_packages must be 1500"
+        );
+        assert_eq!(
+            b["head_packages"].as_u64(),
+            Some(1501),
+            "{key} head_packages must be 1501"
+        );
+        assert_eq!(
+            b["injected_detected"].as_bool(),
+            Some(true),
+            "{key} injected_detected must be true"
+        );
+        assert!(
+            b["explain_latency"]["p50_us"].as_u64().is_some(),
+            "{key} must record explain_latency.p50_us"
+        );
+    }
 
     assert!(
         results.get("commit").is_none(),
@@ -232,6 +277,41 @@ fn repo_tree_hygiene_invariants() {
         !root().join(".github").exists(),
         ".github directory must not exist (local verification only)"
     );
+
+    // Opt-in strict top-level tree allowlist (enabled inside clean git-archive verifications).
+    if std::env::var("LRD_STRICT_TREE").as_deref() == Ok("1") {
+        let expected: BTreeSet<String> = [
+            ".gitignore",
+            "Cargo.lock",
+            "Cargo.toml",
+            "LICENSE",
+            "README.md",
+            "THIRD_PARTY_NOTICES.md",
+            "assets",
+            "crates",
+            "deny.toml",
+            "docs",
+            "scripts",
+            "tools",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+        let mut actual: BTreeSet<String> = BTreeSet::new();
+        for entry in fs::read_dir(root()).expect("read repo root") {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Skip `.git` whether it is a directory or a worktree pointer file.
+            if name == ".git" {
+                continue;
+            }
+            actual.insert(name);
+        }
+        assert_eq!(
+            actual, expected,
+            "strict top-level tree allowlist mismatch under LRD_STRICT_TREE=1"
+        );
+    }
 
     let gen_plates = read("scripts/gen_plates.py");
     let second_line = gen_plates.lines().nth(1).unwrap_or_default();

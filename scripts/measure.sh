@@ -4,17 +4,25 @@
 # Records the release version and host CPU class; no host names, load averages, or paths.
 set -euo pipefail
 export PATH="${HOME}/.cargo/bin:${PATH}"
+export RUSTUP_AUTO_INSTALL=0
+export CARGO_NET_OFFLINE=true
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 ITER="${ITERATIONS:-30}"
 TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}"
 
-CARGO_TARGET_DIR="${TARGET}" cargo +stable build --locked --release -p lrd-cli >/dev/null
+CARGO_TARGET_DIR="${TARGET}" cargo +stable build --offline --locked --release -p lrd-cli >/dev/null
 BIN="${TARGET}/release/lockfile-risk-diff"
 TMP="$(mktemp -d)"
-trap 'rm -rf "${TMP}"' EXIT
+cleanup_tmp() {
+  if [ -n "${TMP:-}" ] && [ -d "${TMP}" ]; then
+    rm -rf "${TMP}"
+  fi
+}
+trap cleanup_tmp EXIT
 
-"${BIN}" replay --format json > "${TMP}/replay.json" || true
+"${BIN}" replay --format json > "${TMP}/replay.json"
 "${BIN}" bench --iterations "${ITER}" --json > "${TMP}/bench.json"
 
 CORES="$(awk -F': ' '/^cpu cores/{print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
@@ -30,22 +38,58 @@ else
 fi
 
 mkdir -p docs/bench
-python3 - "${TMP}" "${DIRTY}" "${CPU}" "${ITER}" <<'PY'
-import json, sys, tomllib
+python3 -I -B - "${TMP}" "${DIRTY}" "${CPU}" "${ITER}" <<'PY'
+import json, pathlib, sys, tomllib
+
 tmp, dirty, cpu, iters = sys.argv[1:]
 with open("Cargo.toml", "rb") as fh:
     version = tomllib.load(fh)["workspace"]["package"]["version"]
-rep = json.load(open(f"{tmp}/replay.json"))
-bench = json.load(open(f"{tmp}/bench.json"))
-names = {"pnpm": "npm", "uv": "PyPI", "cargo": "crates.io", "go": "Go", "gosum": "Go"}
-by = {v: {"attacks": 0, "detected": 0, "benign": 0} for v in names.values()}
+rep = json.loads(pathlib.Path(f"{tmp}/replay.json").read_text(encoding="utf-8"))
+bench = json.loads(pathlib.Path(f"{tmp}/bench.json").read_text(encoding="utf-8"))
+
+if rep.get("all_passed") is not True:
+    raise SystemExit("ERROR: replay suite did not pass all cases")
+if rep.get("attack_passed") != rep.get("attack_total"):
+    raise SystemExit(
+        f"ERROR: replay attack recall incomplete ({rep.get('attack_passed')}/{rep.get('attack_total')})"
+    )
+if rep.get("benign_high_false_positives") != 0:
+    raise SystemExit(
+        f"ERROR: replay benign_high_false_positives is {rep.get('benign_high_false_positives')}, expected 0"
+    )
+
+names = {
+    "pnpm": "npm",
+    "npm": "npm",
+    "uv": "PyPI",
+    "poetry": "PyPI",
+    "cargo": "crates.io",
+    "go": "Go",
+    "gosum": "Go",
+}
+by = {k: {"attacks": 0, "detected": 0, "benign": 0} for k in ("npm", "PyPI", "crates.io", "Go")}
 for c in rep["cases"]:
-    e = names[c["ecosystem"]]
+    eco_key = c["ecosystem"]
+    if eco_key not in names:
+        raise SystemExit(f"ERROR: unmapped replay ecosystem {eco_key!r}")
+    e = names[eco_key]
     if c["kind"] == "attack":
         by[e]["attacks"] += 1
-        by[e]["detected"] += int(c["pass"])
+        by[e]["detected"] += int(bool(c["pass"]))
     else:
         by[e]["benign"] += 1
+
+bench_keys = (
+    "lockfile_diff",
+    "large_cargo_diff",
+    "large_npm_diff",
+    "typosquat",
+    "archive_bomb",
+)
+for bk in bench_keys:
+    if bk not in bench:
+        raise SystemExit(f"ERROR: bench JSON missing required key {bk!r}")
+
 out = {
     "version": version,
     "source_tree_clean": dirty == "0",
@@ -63,9 +107,19 @@ out = {
         "wall_us_median": bench["replay_wall_us"]["p50_us"],
         "by_ecosystem": by,
     },
-    "bench": {k: bench[k] for k in ("lockfile_diff", "typosquat", "archive_bomb")},
+    "bench": {k: bench[k] for k in bench_keys},
 }
-json.dump(out, open("docs/bench/results.json", "w"), indent=2)
-open("docs/bench/results.json", "a").write("\n")
-print(json.dumps({"version": version, "cpu": cpu, "replay_ms": out["replay"]["audit_us_median"] / 1000}))
+out_path = pathlib.Path("docs/bench/results.json")
+out_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+print(
+    json.dumps(
+        {
+            "version": version,
+            "cpu": cpu,
+            "attacks": f"{out['replay']['attack_detected']}/{out['replay']['attack_total']}",
+            "benign_fp": f"{out['replay']['benign_high_or_worse']}/{out['replay']['benign_total']}",
+            "replay_ms": out["replay"]["audit_us_median"] / 1000.0,
+        }
+    )
+)
 PY

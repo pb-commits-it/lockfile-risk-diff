@@ -712,6 +712,30 @@ fn run_bench_cmd(iterations: usize, json: bool) -> Result<ExitCode, String> {
             "pnpm diff ({} -> {} lines, {} packages): p50 {:.2} ms, p95 {:.2} ms; injected package detected: {}",
             d.base_lines, d.head_lines, d.head_packages, ms(d.latency.p50_us), ms(d.latency.p95_us), d.injected_detected
         );
+        let lc = &out.bench.large_cargo_diff;
+        println!(
+            "cargo diff ({} -> {} lines, {} packages): p50 {:.2} ms, p95 {:.2} ms; explain p50 {:.2} ms; max blast {}/100; detected: {}",
+            lc.base_lines,
+            lc.head_lines,
+            lc.head_packages,
+            ms(lc.latency.p50_us),
+            ms(lc.latency.p95_us),
+            ms(lc.explain_latency.p50_us),
+            lc.max_blast_radius,
+            lc.injected_detected
+        );
+        let ln = &out.bench.large_npm_diff;
+        println!(
+            "npm diff ({} -> {} lines, {} packages): p50 {:.2} ms, p95 {:.2} ms; explain p50 {:.2} ms; max blast {}/100; detected: {}",
+            ln.base_lines,
+            ln.head_lines,
+            ln.head_packages,
+            ms(ln.latency.p50_us),
+            ms(ln.latency.p95_us),
+            ms(ln.explain_latency.p50_us),
+            ln.max_blast_radius,
+            ln.injected_detected
+        );
         let t = &out.bench.typosquat;
         println!(
             "typosquat ({} names vs {} corpus): p50 {:.2} ms, p95 {:.2} ms; flagged {}",
