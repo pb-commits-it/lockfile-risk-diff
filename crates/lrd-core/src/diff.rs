@@ -1,8 +1,8 @@
 use crate::model::{
-    dependency_confusion_name_key, sri_digests_compatible, AddedPackage, ArtifactChecksum,
-    BlastRadius, ChecksumKind, ChecksumMutation, DepEdge, DiffSummary, GoReplace, GoReplaceChange,
-    GoSelectionChange, GraphDiff, LockfileGraph, MutatedPackage, NodeKey, PackageNode,
-    PackageSource, RegistryFamily, RemovedPackage, UpdatedPackage, VersionDirection,
+    dependency_confusion_name_key, normalize_sri_string, sri_digests_compatible, AddedPackage,
+    ArtifactChecksum, BlastRadius, ChecksumKind, ChecksumMutation, DepEdge, DiffSummary, GoReplace,
+    GoReplaceChange, GoSelectionChange, GraphDiff, LockfileGraph, MutatedPackage, NodeKey,
+    PackageNode, PackageSource, RegistryFamily, RemovedPackage, UpdatedPackage, VersionDirection,
 };
 use crate::parsers::go_sum::is_local_replace_path;
 use crate::version::{compare_versions, is_patch_or_minor_bump};
@@ -1172,18 +1172,26 @@ fn check_in_place_mutation(
     new_node: &PackageNode,
     intro_paths: &PathIndex<'_>,
 ) -> Option<MutatedPackage> {
-    // Compare per-artifact checksums: only an EXISTING artifact_key whose hash changed
-    // counts as a checksum mutation (adding a new platform wheel, /go.mod pair, or compatible
-    // secondary SRI algorithm such as `sha512-A` -> `sha512-A sha1-B` is benign).
+    // Compare per-artifact checksums: only an EXISTING artifact_key whose hash changed between
+    // base and head counts as a checksum mutation. Check exact equality (and normalized SRI set
+    // equality) first so identical multi-token SRI values never report a self-mutation, while
+    // adding a compatible secondary SRI algorithm (`sha512-A` -> `sha512-A sha1-B`) stays benign.
     let mut checksum_changes = Vec::new();
     for (ak, old_ck) in &old_node.checksums {
         if let Some(new_ck) = new_node.checksums.get(ak) {
-            let changed = match (old_ck.kind, new_ck.kind) {
-                (
-                    ChecksumKind::Sha512Sri | ChecksumKind::Sha256Sri,
-                    ChecksumKind::Sha512Sri | ChecksumKind::Sha256Sri,
-                ) => !sri_digests_compatible(&old_ck.value, &new_ck.value),
-                _ => old_ck.value != new_ck.value,
+            let changed = if old_ck.value == new_ck.value {
+                false
+            } else {
+                match (old_ck.kind, new_ck.kind) {
+                    (
+                        ChecksumKind::Sha512Sri | ChecksumKind::Sha256Sri,
+                        ChecksumKind::Sha512Sri | ChecksumKind::Sha256Sri,
+                    ) => {
+                        normalize_sri_string(&old_ck.value) != normalize_sri_string(&new_ck.value)
+                            && !sri_digests_compatible(&old_ck.value, &new_ck.value)
+                    }
+                    _ => true,
+                }
             };
             if changed {
                 checksum_changes.push(ChecksumMutation {

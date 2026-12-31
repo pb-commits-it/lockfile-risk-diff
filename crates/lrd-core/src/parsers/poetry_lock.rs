@@ -150,6 +150,9 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     let mut name_index = SelectorIndex::default();
     let mut interner = StringInterner::default();
     let mut raw_deps: Vec<(Arc<NodeKey>, Vec<PoetryDep>)> = Vec::with_capacity(raw.package.len());
+    // Deduplicated distinct hash sets per `(NodeKey, artifact_key)` populated only when two
+    // differing hashes are observed for the same artifact (within or across `[[package]]` blocks).
+    let mut conflict_sets: BTreeMap<(NodeKey, String), BTreeSet<String>> = BTreeMap::new();
 
     for (idx, pkg) in raw.package.into_iter().enumerate() {
         let raw_name = pkg.name.trim().to_string();
@@ -190,6 +193,12 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             pkg.source.as_ref(),
             &mut graph.parse_warnings,
         );
+        let key = Arc::new(NodeKey::new(
+            Ecosystem::Poetry,
+            &canonical,
+            &version,
+            source.canonical_key(),
+        ));
 
         let is_dev = (!pkg.groups.is_empty()
             && !pkg.groups.iter().any(|g| g.eq_ignore_ascii_case("main")))
@@ -247,19 +256,11 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             };
             if let Some(prev) = checksums.get(&artifact_key) {
                 if prev.value != value {
-                    if let Some(conflict) = flags
-                        .conflicting_hashes
-                        .iter_mut()
-                        .find(|c| c.artifact_key.as_ref() == artifact_key)
-                    {
-                        conflict.add_distinct_sample(&value);
-                    } else {
-                        flags.conflicting_hashes.push(HashConflict::from_pair(
-                            artifact_key.as_str(),
-                            &prev.value,
-                            &value,
-                        ));
-                    }
+                    let set = conflict_sets
+                        .entry(((*key).clone(), artifact_key.clone()))
+                        .or_default();
+                    set.insert(prev.value.clone());
+                    set.insert(value);
                 }
                 continue;
             }
@@ -392,12 +393,6 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             }
         }
 
-        let key = Arc::new(NodeKey::new(
-            Ecosystem::Poetry,
-            &canonical,
-            &version,
-            source.canonical_key(),
-        ));
         name_index.insert(&canonical, &key);
         raw_deps.push((Arc::clone(&key), deps));
 
@@ -409,19 +404,9 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
             for (ak, ck) in checksums {
                 if let Some(prev) = existing.checksums.get(&ak) {
                     if prev.value != ck.value {
-                        if let Some(conflict) = existing
-                            .flags
-                            .conflicting_hashes
-                            .iter_mut()
-                            .find(|c| c.artifact_key.as_ref() == ak)
-                        {
-                            conflict.add_distinct_sample(&ck.value);
-                        } else {
-                            existing
-                                .flags
-                                .conflicting_hashes
-                                .push(HashConflict::from_pair(ak, &prev.value, &ck.value));
-                        }
+                        let set = conflict_sets.entry(((*key).clone(), ak)).or_default();
+                        set.insert(prev.value.clone());
+                        set.insert(ck.value);
                     }
                 } else {
                     existing.checksums.insert(ak, ck);
@@ -441,6 +426,19 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                     line: block_lines.get(idx).copied(),
                 },
             );
+        }
+    }
+
+    for ((key, artifact_key), set) in conflict_sets {
+        if set.len() > 1 {
+            if let Some(node) = graph.nodes.get_mut(&key) {
+                node.flags
+                    .conflicting_hashes
+                    .push(HashConflict::from_distinct_strs(
+                        artifact_key,
+                        set.iter().map(String::as_str),
+                    ));
+            }
         }
     }
 
@@ -1168,5 +1166,71 @@ files = [{file = "compat-2.1.0-py3-none-any.whl", hash = "sha256:0003"}]
             .filter_map(|e| e.target_key.as_ref().map(|k| k.version.as_str()))
             .collect();
         assert_eq!(versions, BTreeSet::from(["1.5.0", "2.1.0"]));
+    }
+
+    #[test]
+    fn deduplicates_repeated_conflicting_file_hashes_across_and_beyond_sample_cap() {
+        let build = |hashes: &[u8]| -> String {
+            let mut s = String::from(
+                "[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\ngroups = [\"main\"]\nfiles = [\n",
+            );
+            for &h in hashes {
+                s.push_str(&format!(
+                    "    {{file = \"demo-1.0.0-py3-none-any.whl\", hash = \"sha256:{h:064x}\"}},\n"
+                ));
+            }
+            s.push_str("]\n");
+            s
+        };
+        let g_pair = parse(&build(&[1, 2])).unwrap();
+        let g_dup = parse(&build(&[1, 2, 2])).unwrap();
+        let c_pair = &g_pair
+            .nodes
+            .values()
+            .find(|n| n.key.name == "demo")
+            .unwrap()
+            .flags
+            .conflicting_hashes;
+        let c_dup = &g_dup
+            .nodes
+            .values()
+            .find(|n| n.key.name == "demo")
+            .unwrap()
+            .flags
+            .conflicting_hashes;
+        assert_eq!(c_pair.len(), 1);
+        assert_eq!(c_pair[0].total_distinct, 2);
+        assert_eq!(c_dup.len(), 1);
+        assert_eq!(c_dup[0].total_distinct, 2);
+        assert_eq!(c_pair, c_dup);
+
+        let g9 = parse(&build(&[1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
+        let g9_dup = parse(&build(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 9])).unwrap();
+        let g9_chg = parse(&build(&[1, 2, 3, 4, 5, 6, 7, 8, 10])).unwrap();
+        let c9 = &g9
+            .nodes
+            .values()
+            .find(|n| n.key.name == "demo")
+            .unwrap()
+            .flags
+            .conflicting_hashes;
+        let c9_dup = &g9_dup
+            .nodes
+            .values()
+            .find(|n| n.key.name == "demo")
+            .unwrap()
+            .flags
+            .conflicting_hashes;
+        let c9_chg = &g9_chg
+            .nodes
+            .values()
+            .find(|n| n.key.name == "demo")
+            .unwrap()
+            .flags
+            .conflicting_hashes;
+        assert_eq!(c9[0].total_distinct, 9);
+        assert_eq!(c9_dup[0].total_distinct, 9);
+        assert_eq!(c9, c9_dup);
+        assert_ne!(c9, c9_chg);
     }
 }

@@ -6,7 +6,9 @@ pub mod poetry_lock;
 pub mod uv_lock;
 
 use crate::error::LrdError;
-use crate::model::{Ecosystem, LockfileGraph, NodeKey};
+use crate::model::{
+    normalize_sri_string, parse_sri_tokens, Ecosystem, HashConflict, LockfileGraph, NodeKey,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -60,6 +62,63 @@ pub(crate) fn charge_edge_budget(
     }
     *total_edges = next;
     Ok(())
+}
+
+/// Tracks normalized SRI integrity values observed across multiple entries of the same package
+/// version, detecting cross-entry conflicts while tolerating compatible multi-algorithm SRI
+/// extensions (e.g. `sha512-A` alongside `sha512-A sha1-B`) and emitting ONE shared
+/// [`HashConflict`] carrying exact full-set membership.
+#[derive(Default)]
+pub(crate) struct SriConflictTracker {
+    by_alg: HashMap<String, String>,
+    common_algs: Option<HashSet<String>>,
+    has_conflict: bool,
+    distinct_seen: HashSet<String>,
+}
+
+impl SriConflictTracker {
+    pub(crate) fn record(&mut self, raw: &str) {
+        let norm = normalize_sri_string(raw);
+        if !self.distinct_seen.insert(norm) {
+            return;
+        }
+        if self.has_conflict {
+            return;
+        }
+        let tokens = parse_sri_tokens(raw);
+        let mut entry_algs: HashSet<String> = HashSet::with_capacity(tokens.len());
+        for (alg, digest) in tokens {
+            entry_algs.insert(alg.clone());
+            match self.by_alg.get(&alg) {
+                Some(prev) if prev != digest => {
+                    self.has_conflict = true;
+                    return;
+                }
+                None => {
+                    self.by_alg.insert(alg, digest.to_string());
+                }
+                _ => {}
+            }
+        }
+        match &mut self.common_algs {
+            None => self.common_algs = Some(entry_algs),
+            Some(common) => {
+                common.retain(|a| entry_algs.contains(a));
+                if common.is_empty() {
+                    self.has_conflict = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn into_conflict(self, artifact_key: &str) -> Option<HashConflict> {
+        if !self.has_conflict || self.distinct_seen.len() < 2 {
+            return None;
+        }
+        let mut sorted: Vec<String> = self.distinct_seen.into_iter().collect();
+        sorted.sort_unstable();
+        Some(HashConflict::from_sorted_unique(artifact_key, &sorted))
+    }
 }
 
 /// Per-parse string interner sharing `Arc<str>` across graph edges without repeated heap clones.

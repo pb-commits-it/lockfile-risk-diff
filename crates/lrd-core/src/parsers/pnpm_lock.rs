@@ -1,12 +1,11 @@
 use crate::error::LrdError;
 use crate::model::{
-    extract_https_url_host, extract_url_host, normalize_sri_string, sri_digests_compatible,
-    ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, HashConflict, LockfileFlags,
-    LockfileGraph, NodeKey, PackageNode, PackageSource,
+    extract_https_url_host, extract_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
+    Ecosystem, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
 use crate::parsers::{
-    charge_edge_budget, check_field_len, StringInterner, MAX_MARKER_BYTES,
+    charge_edge_budget, check_field_len, SriConflictTracker, StringInterner, MAX_MARKER_BYTES,
     MAX_NPM_PACKAGE_NAME_BYTES, MAX_PACKAGE_NAME_BYTES, MAX_URL_OR_PATH_BYTES, MAX_VERSION_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -63,9 +62,9 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     // it several times in different peer-dependency contexts, each with its own edges, so every
     // edge remembers the owner instance it belongs to and the target instance it leads to.
     let mut deferred_edges: Vec<DeferredEdgeBatch> = Vec::new();
-    // Conflicting integrity values already recorded, per (package, artifact key): many peer
-    // variants of one package cost O(1) each instead of a rescan of the recorded values.
-    let mut recorded_conflicts: HashSet<(NodeKey, String, String)> = HashSet::new();
+    // Conflicting integrity values tracked per (package, artifact key) via SriConflictTracker so
+    // peer variants are compared on exact full-set membership even beyond 8 distinct digests.
+    let mut sri_trackers: BTreeMap<(NodeKey, String), SriConflictTracker> = BTreeMap::new();
     let mut saw_requires_build_key = false;
 
     // 1. Parse `packages:` section (present in both v6 and v9).
@@ -154,37 +153,18 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                         None => {
                             existing.checksums.insert(ak, ck);
                         }
-                        Some(prev) if !sri_digests_compatible(&prev.value, &ck.value) => {
-                            // Peer-variant keys of the same (name, version, source) must share one
-                            // tarball; differing integrity values are a swap signal (LRD-001).
-                            let prev_norm = normalize_sri_string(&prev.value);
-                            let new_norm = normalize_sri_string(&ck.value);
-                            let conflicts = &mut existing.flags.conflicting_hashes;
-                            if let Some(conflict) =
-                                conflicts.iter_mut().find(|c| c.artifact_key.as_ref() == ak)
-                            {
-                                if recorded_conflicts.insert((
-                                    (*key).clone(),
-                                    ak.clone(),
-                                    new_norm.clone(),
-                                )) {
-                                    conflict.add_distinct_sample(&new_norm);
-                                }
-                            } else {
-                                recorded_conflicts.insert((
-                                    (*key).clone(),
-                                    ak.clone(),
-                                    prev_norm.clone(),
-                                ));
-                                recorded_conflicts.insert((
-                                    (*key).clone(),
-                                    ak.clone(),
-                                    new_norm.clone(),
-                                ));
-                                conflicts.push(HashConflict::from_pair(ak, &prev_norm, &new_norm));
+                        Some(prev) => {
+                            let tracker_key = ((*key).clone(), ak);
+                            if prev.value != ck.value || sri_trackers.contains_key(&tracker_key) {
+                                let tracker =
+                                    sri_trackers.entry(tracker_key).or_insert_with(|| {
+                                        let mut t = SriConflictTracker::default();
+                                        t.record(&prev.value);
+                                        t
+                                    });
+                                tracker.record(&ck.value);
                             }
                         }
-                        Some(_) => {}
                     }
                 }
                 deferred_edges.push((Arc::clone(&key), peer_arc, edges_spec));
@@ -207,6 +187,14 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
                     .push(Arc::clone(&key));
                 deferred_edges.push((Arc::clone(&key), peer_arc, edges_spec));
                 graph.nodes.insert((*key).clone(), node);
+            }
+        }
+    }
+
+    for ((key, ak), tracker) in sri_trackers {
+        if let Some(conflict) = tracker.into_conflict(&ak) {
+            if let Some(node) = graph.nodes.get_mut(&key) {
+                node.flags.conflicting_hashes.push(conflict);
             }
         }
     }

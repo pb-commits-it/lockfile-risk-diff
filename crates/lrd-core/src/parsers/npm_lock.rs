@@ -1,19 +1,18 @@
 use crate::error::LrdError;
 use crate::json_guard::{scan_and_collect_package_lines, MAX_JSON_DEPTH};
 use crate::model::{
-    extract_https_url_host, extract_url_host, normalize_sri_string, parse_sri_tokens,
-    ArtifactChecksum, ChecksumKind, DepEdge, DepKind, Ecosystem, HashConflict, LockfileFlags,
-    LockfileGraph, NodeKey, PackageNode, PackageSource, MAX_CONFLICT_SAMPLE_HASHES,
+    extract_https_url_host, extract_url_host, ArtifactChecksum, ChecksumKind, DepEdge, DepKind,
+    Ecosystem, HashConflict, LockfileFlags, LockfileGraph, NodeKey, PackageNode, PackageSource,
 };
 use crate::parsers::cargo_lock::is_full_git_sha;
 use crate::parsers::pnpm_lock::{check_tarball_name_mismatch, OFFICIAL_NPM_HOSTS};
 use crate::parsers::{
-    charge_edge_budget, check_field_len, StringInterner, MAX_NPM_PACKAGE_NAME_BYTES,
-    MAX_PACKAGE_NAME_BYTES, MAX_URL_OR_PATH_BYTES, MAX_VERSION_BYTES,
+    charge_edge_budget, check_field_len, SriConflictTracker, StringInterner,
+    MAX_NPM_PACKAGE_NAME_BYTES, MAX_PACKAGE_NAME_BYTES, MAX_URL_OR_PATH_BYTES, MAX_VERSION_BYTES,
 };
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -718,70 +717,6 @@ pub fn parse(content: &str) -> Result<LockfileGraph, LrdError> {
     }
 
     Ok(graph)
-}
-
-#[derive(Default)]
-struct SriConflictTracker {
-    by_alg: HashMap<String, String>,
-    common_algs: Option<HashSet<String>>,
-    has_conflict: bool,
-    distinct_seen: HashSet<String>,
-    samples: BTreeSet<String>,
-}
-
-impl SriConflictTracker {
-    fn record(&mut self, raw: &str) {
-        let norm = normalize_sri_string(raw);
-        if !self.distinct_seen.insert(norm.clone()) {
-            return;
-        }
-        if self.samples.len() < MAX_CONFLICT_SAMPLE_HASHES {
-            self.samples.insert(norm);
-        } else if self.samples.last().is_some_and(|last| norm < *last) {
-            self.samples.pop_last();
-            self.samples.insert(norm);
-        }
-
-        if self.has_conflict {
-            return;
-        }
-        let tokens = parse_sri_tokens(raw);
-        let mut entry_algs: HashSet<String> = HashSet::with_capacity(tokens.len());
-        for (alg, digest) in tokens {
-            entry_algs.insert(alg.clone());
-            match self.by_alg.get(&alg) {
-                Some(prev) if prev != digest => {
-                    self.has_conflict = true;
-                    return;
-                }
-                None => {
-                    self.by_alg.insert(alg, digest.to_string());
-                }
-                _ => {}
-            }
-        }
-        match &mut self.common_algs {
-            None => self.common_algs = Some(entry_algs),
-            Some(common) => {
-                common.retain(|a| entry_algs.contains(a));
-                if common.is_empty() {
-                    self.has_conflict = true;
-                }
-            }
-        }
-    }
-
-    fn into_conflict(self, artifact_key: &str) -> Option<HashConflict> {
-        if !self.has_conflict {
-            return None;
-        }
-        let samples: Arc<[Arc<str>]> = self.samples.into_iter().map(Arc::from).collect();
-        Some(HashConflict {
-            artifact_key: Arc::from(artifact_key),
-            sample_hashes: samples,
-            total_distinct: self.distinct_seen.len(),
-        })
-    }
 }
 
 struct ParsedNpmEntry<'a> {

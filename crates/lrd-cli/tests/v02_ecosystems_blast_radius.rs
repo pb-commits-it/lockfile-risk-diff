@@ -890,3 +890,355 @@ fn npm_sri_normalization_avoids_false_conflict_and_ignores_unchanged_base_confli
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn go_sum_conflict_membership_detects_changes_across_both_sides_of_display_sample_limit() {
+    let dir = temp_dir("go-sum-conflict-cap");
+
+    // Ten lexicographically ordered 32-byte base64 `h1:` digests so items 9 and 10 fall strictly
+    // outside the 8-entry display sample while keeping the display sample and total count equal.
+    let digests = [
+        "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "h1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+        "h1:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=",
+        "h1:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=",
+        "h1:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=",
+        "h1:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=",
+        "h1:GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG=",
+        "h1:HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH=",
+        "h1:IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII=",
+        "h1:JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ=",
+    ];
+    let build_go_sum = |indices: &[usize]| -> String {
+        let mut s = String::new();
+        for &idx in indices {
+            s.push_str(&format!("example.org/demo v1.0.0 {}\n", digests[idx]));
+        }
+        s
+    };
+
+    // 1. 8 distinct h1: entries, changing the 8th -> Critical LRD-001, exit 1.
+    let base_eight = dir.join("base8-go.sum");
+    let head_eight = dir.join("head8-go.sum");
+    fs::write(&base_eight, build_go_sum(&[0, 1, 2, 3, 4, 5, 6, 7])).unwrap();
+    fs::write(&head_eight, build_go_sum(&[0, 1, 2, 3, 4, 5, 6, 8])).unwrap();
+    let out8 = bin()
+        .args([
+            "diff",
+            base_eight.to_str().unwrap(),
+            head_eight.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run 8-entry go.sum diff");
+    assert_eq!(
+        out8.status.code(),
+        Some(1),
+        "changing 8th of 8 go.sum hashes must fail critical: {}",
+        String::from_utf8_lossy(&out8.stdout)
+    );
+    let v8: Value = serde_json::from_slice(&out8.stdout).expect("valid json");
+    assert!(v8["findings"].as_array().unwrap().iter().any(|f| {
+        f["package_name"] == "example.org/demo"
+            && f["rule_id"] == "LRD-001"
+            && f["severity"] == "critical"
+    }));
+
+    // 2. 9 distinct h1: entries, changing the 9th (beyond the 8-entry display sample) to a 10th
+    //    -> Critical LRD-001, exit 1.
+    let base_nine = dir.join("base9-go.sum");
+    let head_nine_changed = dir.join("head9-changed-go.sum");
+    fs::write(&base_nine, build_go_sum(&[0, 1, 2, 3, 4, 5, 6, 7, 8])).unwrap();
+    fs::write(
+        &head_nine_changed,
+        build_go_sum(&[0, 1, 2, 3, 4, 5, 6, 7, 9]),
+    )
+    .unwrap();
+    let out9_changed = bin()
+        .args([
+            "diff",
+            base_nine.to_str().unwrap(),
+            head_nine_changed.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run 9-entry changed go.sum diff");
+    assert_eq!(
+        out9_changed.status.code(),
+        Some(1),
+        "changing 9th of 9 go.sum hashes must fail critical: {}",
+        String::from_utf8_lossy(&out9_changed.stdout)
+    );
+    let v9c: Value = serde_json::from_slice(&out9_changed.stdout).expect("valid json");
+    assert!(v9c["findings"].as_array().unwrap().iter().any(|f| {
+        f["package_name"] == "example.org/demo"
+            && f["rule_id"] == "LRD-001"
+            && f["severity"] == "critical"
+    }));
+
+    // 3. Unchanged 9-entry go.sum -> exit 0, 0 findings.
+    let out9_same = bin()
+        .args([
+            "diff",
+            base_nine.to_str().unwrap(),
+            base_nine.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run unchanged 9-entry go.sum diff");
+    assert_eq!(
+        out9_same.status.code(),
+        Some(0),
+        "unchanged 9-entry go.sum must exit 0: {}",
+        String::from_utf8_lossy(&out9_same.stdout)
+    );
+    let v9s: Value = serde_json::from_slice(&out9_same.stdout).expect("valid json");
+    assert!(v9s["findings"].as_array().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn npm_identical_multi_token_sri_reports_zero_findings_while_mutated_token_fails_critical() {
+    let dir = temp_dir("npm-multi-sri");
+    let h1 = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let h2 = "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==";
+    let h3 = "sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC==";
+
+    let npm_lock = |integrity: &str| {
+        format!(
+            r#"{{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{ "name": "app", "version": "1.0.0", "dependencies": {{ "helper": "1.0.0" }} }},
+    "node_modules/helper": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/helper/-/helper-1.0.0.tgz",
+      "integrity": "{integrity}"
+    }}
+  }}
+}}"#
+        )
+    };
+
+    let base_multi = dir.join("base-package-lock.json");
+    let head_identical = dir.join("head-identical-package-lock.json");
+    let head_reordered = dir.join("head-reordered-package-lock.json");
+    let head_mutated = dir.join("head-mutated-package-lock.json");
+    let base_single = dir.join("base-single-package-lock.json");
+
+    let two_tokens = format!("{h1} {h2}");
+    fs::write(&base_multi, npm_lock(&two_tokens)).unwrap();
+    fs::write(&head_identical, npm_lock(&two_tokens)).unwrap();
+    fs::write(&head_reordered, npm_lock(&format!("{h2} {h1}"))).unwrap();
+    fs::write(&head_mutated, npm_lock(&format!("{h1} {h3}"))).unwrap();
+    fs::write(&base_single, npm_lock(h1)).unwrap();
+
+    // 1. Byte-identical v3 lockfiles with two space-separated sha512 tokens -> exit 0, 0 findings.
+    let same = bin()
+        .args([
+            "diff",
+            base_multi.to_str().unwrap(),
+            head_identical.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run identical multi-token sri diff");
+    assert_eq!(
+        same.status.code(),
+        Some(0),
+        "identical multi-token SRI lockfiles must exit 0: {}",
+        String::from_utf8_lossy(&same.stdout)
+    );
+    let vs: Value = serde_json::from_slice(&same.stdout).expect("valid json");
+    assert!(
+        vs["findings"].as_array().unwrap().is_empty(),
+        "expected 0 findings on byte-identical multi-token SRI lockfiles: {vs}"
+    );
+
+    // 2. Reordered identical token set -> exit 0, 0 findings.
+    let reord = bin()
+        .args([
+            "diff",
+            base_multi.to_str().unwrap(),
+            head_reordered.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run reordered multi-token sri diff");
+    assert_eq!(reord.status.code(), Some(0));
+    let vr: Value = serde_json::from_slice(&reord.stdout).expect("valid json");
+    assert!(vr["findings"].as_array().unwrap().is_empty());
+
+    // 3. Changing one of the two sha512 tokens -> exit 1, Critical LRD-001.
+    let mut_out = bin()
+        .args([
+            "diff",
+            base_multi.to_str().unwrap(),
+            head_mutated.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run mutated multi-token sri diff");
+    assert_eq!(mut_out.status.code(), Some(1));
+    let vm: Value = serde_json::from_slice(&mut_out.stdout).expect("valid json");
+    assert!(vm["findings"].as_array().unwrap().iter().any(|f| {
+        f["package_name"] == "helper" && f["rule_id"] == "LRD-001" && f["severity"] == "critical"
+    }));
+
+    // 4. Appending a conflicting second sha512 token to a single-token entry -> exit 1, Critical LRD-001.
+    let append_out = bin()
+        .args([
+            "diff",
+            base_single.to_str().unwrap(),
+            head_identical.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run appended sha512 token diff");
+    assert_eq!(append_out.status.code(), Some(1));
+    let va: Value = serde_json::from_slice(&append_out.stdout).expect("valid json");
+    assert!(va["findings"].as_array().unwrap().iter().any(|f| {
+        f["package_name"] == "helper" && f["rule_id"] == "LRD-001" && f["severity"] == "critical"
+    }));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn poetry_repeated_conflicting_file_rows_preserve_exact_distinct_count_and_stay_quiet() {
+    let dir = temp_dir("poetry-repeat-hash");
+    let build_poetry = |hashes: &[u8]| -> String {
+        let mut s = String::from(
+            "# This file is automatically @generated by Poetry 2.0.0\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\ngroups = [\"main\"]\nfiles = [\n",
+        );
+        for &n in hashes {
+            s.push_str(&format!(
+                "    {{file = \"demo-1.0.0-py3-none-any.whl\", hash = \"sha256:{n:064x}\"}},\n"
+            ));
+        }
+        s.push_str("]\n\n[metadata]\nlock-version = \"2.0\"\ncontent-hash = \"1234\"\n");
+        s
+    };
+
+    // 1. `[1, 2]` vs `[1, 2, 2]` -> unchanged two-value conflict -> exit 0, 0 findings.
+    let base_pair = dir.join("base2-poetry.lock");
+    let head_pair_dup = dir.join("head2-dup-poetry.lock");
+    fs::write(&base_pair, build_poetry(&[1, 2])).unwrap();
+    fs::write(&head_pair_dup, build_poetry(&[1, 2, 2])).unwrap();
+    let out2 = bin()
+        .args([
+            "diff",
+            base_pair.to_str().unwrap(),
+            head_pair_dup.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run poetry [1,2] vs [1,2,2] diff");
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "repeated file row [1,2] -> [1,2,2] must stay quiet: {}",
+        String::from_utf8_lossy(&out2.stdout)
+    );
+    let v2: Value = serde_json::from_slice(&out2.stdout).expect("valid json");
+    assert!(
+        v2["findings"].as_array().unwrap().is_empty(),
+        "expected 0 findings on [1,2] -> [1,2,2]: {v2}"
+    );
+
+    // 2. Repeating a 9th value outside the 8-entry display sample (`[1..9]` vs `[1..9, 9]`) -> exit 0.
+    let base_nine = dir.join("base9-poetry.lock");
+    let head_nine_dup = dir.join("head9-dup-poetry.lock");
+    let head_nine_chg = dir.join("head9-chg-poetry.lock");
+    fs::write(&base_nine, build_poetry(&[1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
+    fs::write(
+        &head_nine_dup,
+        build_poetry(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 9]),
+    )
+    .unwrap();
+    fs::write(&head_nine_chg, build_poetry(&[1, 2, 3, 4, 5, 6, 7, 8, 10])).unwrap();
+
+    let out9_dup = bin()
+        .args([
+            "diff",
+            base_nine.to_str().unwrap(),
+            head_nine_dup.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run poetry [1..9] vs [1..9,9] diff");
+    assert_eq!(out9_dup.status.code(), Some(0));
+    let v9d: Value = serde_json::from_slice(&out9_dup.stdout).expect("valid json");
+    assert!(v9d["findings"].as_array().unwrap().is_empty());
+
+    // 3. Changing the 9th value outside the display sample (`[1..9]` vs `[1..8, 10]`) -> Critical LRD-001.
+    let out9_chg = bin()
+        .args([
+            "diff",
+            base_nine.to_str().unwrap(),
+            head_nine_chg.to_str().unwrap(),
+            "--as-of",
+            FIXED_AS_OF,
+            "--fail-on",
+            "critical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run poetry [1..9] vs [1..8,10] diff");
+    assert_eq!(out9_chg.status.code(), Some(1));
+    let v9c: Value = serde_json::from_slice(&out9_chg.stdout).expect("valid json");
+    assert!(v9c["findings"].as_array().unwrap().iter().any(|f| {
+        f["package_name"] == "demo" && f["rule_id"] == "LRD-001" && f["severity"] == "critical"
+    }));
+
+    let _ = fs::remove_dir_all(&dir);
+}
